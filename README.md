@@ -118,6 +118,85 @@ powershell -ExecutionPolicy Bypass -File client\build_exe.ps1
   点了没反应），该开关用于关掉这个行为。
 
 
+## .NET 桌面版（WPF 原生客户端）
+
+除了 Python 客户端，仓库还提供一个用 .NET 11 + WPF 写的原生 Windows 客户端，
+位于 `desktop/`。它不依赖 Python / pygame，界面是 Windows Terminal 风格的多标签窗口。
+
+### 与 Python 版的区别
+
+| | Python 版 (`client/`) | .NET 桌面版 (`desktop/`) |
+|---|---|---|
+| 界面 | pygame 单窗口 | WPF 无边框多标签（Terminal 风格） |
+| 多设备 | 一个实例一台设备 | 单窗口多标签，点「+」切换 |
+| 解码 | ffmpeg 子进程 | ffmpeg 子进程（同样方案） |
+| 分发体积 | 约 60 MB（内嵌 Python） | 64 MB 自包含 / 330 KB 框架依赖 |
+| 运行前提 | 无（已内嵌） | 自包含版无；精简版需 .NET 11 桌面运行时 |
+
+### 编译
+
+需要 **.NET 11 SDK**。脚本会依次尝试 `-DotnetRoot` 参数、`$env:DOTNET_ROOT`、
+PATH 中的 dotnet、`C:\Program Files\dotnet`：
+
+```powershell
+# 两个版本都构建
+powershell -ExecutionPolicy Bypass -File desktop\build.ps1
+
+# 只构建精简版（编译快，本机已装 .NET 11 运行时）
+powershell -ExecutionPolicy Bypass -File desktop\build.ps1 -Lite
+
+# 只构建自包含便携版
+powershell -ExecutionPolicy Bypass -File desktop\build.ps1 -Portable
+```
+
+产物：
+
+| 路径 | 体积 | 说明 |
+|---|---|---|
+| `dist\OhScrcpyDesktop.exe` | 约 64 MB | 自包含，拷走即用 |
+| `dist\lite\OhScrcpyDesktop.exe` | 约 330 KB | 需 .NET 11 桌面运行时 |
+
+两者都是单文件，设备端 `ohscrcpy` 二进制已内嵌，运行时自动推送到设备。
+
+### 使用
+
+**纯 UI 操作，不需要任何命令行参数**：点左上角「+」从下拉列表选设备即可投屏。
+多设备是在下拉列表里选，不是命令行指定。
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ 🖥 │ ● com3k3321280036 ✕ │ + │            ─  □  ✕ │ ← 标题栏
+├──────────────────────────────────────────────────────────────┤
+│                     （投屏画面，16:9 无黑边）                  │
+└──────────────────────────────────────────────────────────────┘
+```
+
+快捷键：
+
+| 按键 | 功能 |
+|---|---|
+| `Ctrl+T` | 新建标签（选设备） |
+| `Ctrl+W` | 关闭当前标签 |
+| `Ctrl+Tab` | 切换标签 |
+| `Ctrl+1..9` | 跳到第 N 个标签 |
+| `Ctrl+S` | 截图 |
+| `Esc` | 关闭窗口 |
+
+可选参数（一般用不到）：`-v/--verbose`、`--log <文件>`、`--server-args <s>`、
+`--decode-threads <n>`、`--hdc <路径>`、`--server-bin <路径>`、`--keep-esc`、
+`-h/--help`。
+
+### 图标
+
+应用图标是「两台交错叠放的显示器」，由 `desktop/make_icon.py` 生成（需要 Pillow）：
+
+```powershell
+python desktop\make_icon.py
+```
+
+脚本按目标尺寸分别绘制，而不是简单缩小母版 —— 小尺寸（16/22/24px）用更大的
+缩放比例，否则线间距不足 1 像素，两台电脑会糊成一团。改完图标需重新构建 exe。
+
 ## 使用方法
 
 ### 无物理显示器（虚拟屏模式）
@@ -277,4 +356,11 @@ ffplay capture.h264
 | `client/ohscrcpy_client.py` | Python 客户端（ffmpeg 解码 + pygame 渲染） |
 | `client/test_rotation.py` | 旋转跟随无头回归脚本（验证旋转帧头与点击坐标） |
 | `client/build_exe.ps1` | 打包单文件 exe 的脚本（内嵌 ffmpeg 与设备端二进制） |
+| `desktop/OhScrcpyDesktop.csproj` | .NET 桌面版工程（net11.0-windows, WPF） |
+| `desktop/MainWindow.xaml{,.cs}` | 主窗口：自定义标题栏、多标签、设备下拉 |
+| `desktop/CastView.xaml{,.cs}` | 单个投屏视图：画面渲染 + 鼠标键盘注入 |
+| `desktop/Core/` | 核心逻辑：会话、hdc、视频接收、ffmpeg 解码、帧渲染 |
+| `desktop/Core/WindowChromeHelper.cs` | 无边框窗口：缩放热区、标题栏拖动、DWM 阴影 |
+| `desktop/make_icon.py` | 生成应用图标（多尺寸 ico + 各档 png） |
+| `desktop/build.ps1` | .NET 桌面版发布脚本（自包含 / 框架依赖两种） |
 

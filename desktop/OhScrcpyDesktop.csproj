@@ -1,0 +1,56 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <AssemblyName>OhScrcpyDesktop</AssemblyName>
+    <RootNamespace>OhScrcpyDesktop</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+    <Version>1.0.0</Version>
+    <Product>ohscrcpy Desktop</Product>
+    <Description>OpenHarmony 投屏工具 — 原生 .NET 客户端（ffmpeg 解码）</Description>
+
+    <!-- 发布默认值（publish.cmd 会按需覆盖） -->
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>true</SelfContained>
+    <!-- WPF 的 DirectWriteForwarder.dll 是原生依赖，且 WPF 会以「按路径加载」
+         的方式找它，仅靠 IncludeNativeLibrariesForSelfExtract 不够 —— 必须让
+         所有内容随包解压到临时目录（IncludeAllContentForSelfExtract），否则启动
+         即崩（BadImageFormatException / 找不到 DirectWriteForwarder）。
+         这个属性会被 MSBuild 提示为旧版兼容模式（NETSDK1244），但对 WPF 单文件
+         是必需的，属于已知取舍。 -->
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+
+    <!-- 不生成调试符号（能省几 MB，也无害） -->
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 设备端 riscv64 二进制：运行时推送到设备 /data/local/tmp/ -->
+    <EmbeddedResource Include="Assets\ohscrcpy" LogicalName="OhScrcpyDesktop.Assets.ohscrcpy" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 图标资源：XAML 里用 Source="Assets/xxx.png" 引用，必须标成 Resource -->
+    <Resource Include="Assets\app-title.png" />
+    <Resource Include="Assets\app-64.png" />
+    <Resource Include="Assets\app-256.png" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 编译期资源不需要进发布产物 -->
+    <None Remove="Assets\**" />
+  </ItemGroup>
+
+</Project>

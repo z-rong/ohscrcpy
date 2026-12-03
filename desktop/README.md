@@ -1,0 +1,432 @@
+# ohscrcpy Desktop
+
+OpenHarmony 投屏客户端 —— 纯 .NET 原生窗口（WPF），ffmpeg 解码，Windows Terminal 风格的标签式界面。
+是 [ohscrcpy](../) 的 PC 端重写版：不再需要 Python / pygame，单个 exe 拷走即用。
+
+> 这份文档讲**实现细节**（协议、hdc 坑、渲染、无边框窗口等），面向改代码的人。
+> 只想用的话看[仓库根 README](../README.md#net-桌面版wpf-原生客户端)的「.NET 桌面版」一节。
+
+目录结构：
+
+```
+desktop/
+├── OhScrcpyDesktop.csproj   工程文件（net11.0-windows, WPF, 单文件发布）
+├── MainWindow.xaml{,.cs}    主窗口：自定义标题栏、多标签、设备下拉
+├── CastView.xaml{,.cs}      单个投屏视图：画面渲染 + 鼠标键盘注入
+├── AppOptions.cs            命令行参数解析（正常使用不需要）
+├── Program.cs               入口
+├── Core/                    核心逻辑（见下）
+├── Assets/                  图标 + 内嵌的设备端二进制
+├── make_icon.py             生成应用图标
+└── build.ps1                发布脚本
+```
+
+`Core/` 各模块：
+
+| 文件 | 职责 |
+|---|---|
+| `CastSession.cs` | 一个标签页的完整生命周期（连接、状态、渲染调度、旋转轮询） |
+| `DeviceSession.cs` | 设备侧准备：推二进制、建 fport、启动服务端、查询显示信息 |
+| `HdcRunner.cs` | hdc 命令封装 |
+| `VideoReceiver.cs` | TCP 接收视频流，按 25 字节帧头切分 NALU |
+| `FfmpegDecoder.cs` | ffmpeg 子进程解码，只保留最新帧 |
+| `FrameRenderer.cs` | NV12 → BGRA + 黑边裁剪 + 旋转，写入 WriteableBitmap |
+| `LetterboxDetector.cs` | 检测编码帧里的真实内容区（有些设备带黑边） |
+| `CtrlClient.cs` | 输入事件发送（触摸/按键） |
+| `KeyMap.cs` | PC 键码 → 设备键码映射 |
+| `Proto.cs` | 线路协议常量与结构 |
+| `WindowChromeHelper.cs` | 无边框窗口：缩放热区、标题栏拖动、DWM 阴影 |
+| `EmbeddedAssets.cs` | 从程序集资源取出内嵌的设备端二进制 |
+| `Log.cs` / `DpiHelper.cs` | 日志、DPI 换算 |
+
+## 界面
+
+Windows Terminal 风格的标题栏：标签、加号、窗口按钮全部在同一行，没有独立状态栏。
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ 🖥 │ ● com3k3321280036 ✕ │ + │            ─  □  ✕ │ ← 标题栏
+├──────────────────────────────────────────────────────────────┤
+│                                                              │
+│                     （投屏画面，16:9 无黑边）                  │
+│                                                              │
+└──────────────────────────────────────────────────────────────┘
+```
+
+- 无边框窗口（`WindowStyle=None`），标题栏自己画
+- **标题栏用深灰 `#1F1F1F`，画面区用纯黑 `#0C0C0C`** —— 两者同色会糊成一片，
+  分不清边界
+- 标题栏固定 34px 高（用 `Auto` 会在窗口较矮时被挤到 12px，控件显示不全）
+- 顶部一行同时容纳：应用图标、标签、加号、最小化/最大化/关闭
+- **窗口打开时画面区正好 16:9**，1920×1080 的设备投上来直接铺满、无黑边
+- 没有底部状态栏，设备数据不常驻显示（需要时看日志）
+
+**纯 UI 操作，不需要任何命令行参数。**
+
+### 应用图标
+
+图标是**两台交叠的显示器**：白色在前、蓝色在后，各带支架和底座，
+表达「画面投到另一块屏幕上」的含义。由 `make_icon.py` 生成（需要 Pillow）：
+
+```powershell
+python make_icon.py
+```
+
+设计要点：
+
+- **两台都只描边、内部透明**。白色那台如果用实心填充压上去，会把蓝色框的
+  线条盖掉，看起来像「白块贴蓝块」；只有描边才能让蓝线穿过白框，
+  形成真正的「框图叠框图」效果。
+- **重叠**：蓝色那台偏右上、白色那台偏左下，两个框交叠约 1/3。
+- **配色**：黑色背景（纯黑 `#0C0C0C` 小尺寸 / 渐变 `#161616→#080808` 大尺寸）、
+  白色 `#FFFFFF` 前景、蓝色 `#4A9EFF` 投影。
+
+调整位置时只需改 `draw_glyph` 里两个 `draw_display` 的归一化坐标
+（`x0, y0, x1, y1` 是屏幕框，`base_y` 是底座高度）。
+
+脚本会输出多套资源，**分别按目标尺寸绘制而不是简单缩小**，这样小尺寸才不糊：
+
+| 文件 | 用途 |
+|---|---|
+| `Assets/app.ico` | exe 图标（16/24/32/48/64/128/256 七个尺寸） |
+| `Assets/app-title.png` | 标题栏 22px，按 22px 直接绘制 |
+| `Assets/app-24.png` / `app-32.png` | 小尺寸显示场景（任务栏缩略图等） |
+| `Assets/app-64.png` / `app-256.png` | 窗口 `Window.Icon`、文档配图 |
+
+小尺寸版单独走 `small=True` 分支：线条更粗、偏移更小，因为直接缩小 256px
+母版会在 20px 左右糊成一团。
+
+exe 图标来自 csproj 的 `<ApplicationIcon>Assets\app.ico</ApplicationIcon>`；
+窗口自己（标题栏、Alt+Tab）还要在 `MainWindow` 里单独设 `Window.Icon`
+（`ApplyWindowIcon()` 从 pack URI 加载 256px 版本），否则显示默认白纸图标。
+
+| 操作 | 效果 |
+|---|---|
+| 点左上角 **+** | 下拉列出所有在线设备 |
+| 在下拉里选一台设备 | 新建标签并开始投屏 |
+| 点标签 | 切换到该设备的画面 |
+| 点标签上的 **✕** | 关闭标签，并清理设备端（停进程、删转发、删文件） |
+| 点画面 | 触摸注入（等价手指点按、拖动） |
+| 右键画面 | 从屏幕左缘向内滑（返回手势） |
+| 滚轮 | 滚动 |
+| PC 键盘 | 直接输入到设备（含 Shift/Ctrl/Alt 组合键） |
+
+快捷键：
+
+| 快捷键 | 效果 |
+|---|---|
+| `Ctrl+T` | 打开设备下拉（同点 +） |
+| `Ctrl+W` | 关闭当前标签 |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | 下一个 / 上一个标签 |
+| `Ctrl+1` … `Ctrl+9` | 跳到第 N 个标签 |
+| `Ctrl+S` | 截图到「图片\ohscrcpy」 |
+| `Esc` | 关闭窗口（`--keep-esc` 可改为发给设备） |
+
+## 为什么不用 Media Foundation
+
+最初方案是用系统自带的 Media Foundation 解码 H.264（零依赖、硬件加速）。实测在
+**Windows 11 企业版 LTSC** 上不可行：
+
+| 验证项 | 结果 |
+|---|---|
+| `MFTEnumEx` 枚举 VIDEO_DECODER 类别 | ✅ 列出了 `Microsoft H264 Video Decoder MFT` |
+| 激活该 MFT + `SetInputType` | ❌ 一律 `0x80004001`（E_NOTIMPL） |
+| SourceReader 读 mp4 | ✅ 能读出 H.264 压缩帧 |
+| 请求任何解码输出（NV12/RGB32） | ❌ 一律 `0x80070057` |
+| 同一段流用 ffmpeg 解码 | ✅ 全部正常 |
+
+根因是 LTSC 版的解码器 MFT 是非功能代理对象。这个限制会跟着程序走（用户换台
+LTSC 机器就坏），所以改用 ffmpeg 进程解码：兼容性最好，且 ffmpeg 自己做
+`-hwaccel auto` 硬件加速协商（本机实测成功用上 dxva2）。
+
+## 架构
+
+```
+每个标签页 = 一个 CastSession
+┌──────────────────────────────────────────────────────────────┐
+│ CastSession                                                   │
+│   ├ DeviceSession   hdc 自动化：推二进制/端口槽/虚拟屏 UI 补齐 │
+│   ├ CtrlClient      控制通道：触摸/按键注入                    │
+│   ├ VideoReceiver   TCP 收帧、断线重连、分辨率维护             │
+│   ├ FfmpegDecoder   stdin 喂 NALU → stdout 收原始帧            │
+│   └ FrameRenderer   NV12→BGRA、旋转、复用 WriteableBitmap      │
+└──────────────────────────────────────────────────────────────┘
+        ↕ 事件（PropertyChanged / BitmapChanged）
+   CastView（画面 + 输入层 + 状态遮罩）
+        ↕
+   MainWindow（标签栏、+ 下拉、状态栏、键盘路由）
+```
+
+后台标签不占 CPU：渲染循环只画当前活动标签。
+
+## 关键实现要点
+
+### 线路协议（真机验证）
+
+**帧头是 25 字节，不是 README 里写的 29 字节。** 早期文档多算了一个 `rotation`
+int32；多读 4 字节会把负载起始码 `00 00 00 01` 吞进帧头，从第二帧起整体错位，
+表现为 `magic` 随机、疯狂重连。
+
+| 偏移 | 字段 | 类型 | 说明 |
+|---|---|---|---|
+| 0 | magic | uint32 | 固定 `0x4F485343`（"OHSC"） |
+| 4 | flags | uint8 | bit0 = 关键帧 |
+| 5 | pts | int64 | 时间戳（微秒） |
+| 13 | size | int32 | NALU 字节数（含负载内的起始码） |
+| 17 | width | int32 | 编码帧宽度 |
+| 21 | height | int32 | 编码帧高度 |
+| 25 | data | bytes | H.264 NALU（Annex-B） |
+
+控制消息：`0x01/0x02/0x03` 鼠标、`0x04` 滚轮、`0x11/0x12/0x13` 触摸、
+`0x21/0x22` 按键。
+
+**触摸（0x11/0x12/0x13）是主路径**：设备端把它映射为
+`SOURCE_TYPE_TOUCHSCREEN` 的 DOWN/MOVE/UP，与真实手指操作等价，桌面图标、
+列表滚动、长按菜单都能响应。鼠标系列走 `BUTTON_DOWN/UP`，部分系统版本上
+桌面图标点不动，因此只用作后备。
+
+### 三个 hdc 坑
+
+1. **本地 TCP 端口是全局的**，不按设备隔离。第二台设备再用 `tcp:8554` 会直接
+   失败（`[Fail]TCP Port listen failed`）。本实现按设备 ID 的 CRC32 分配端口槽
+   （视频/控制成对），最多 40 个槽位。
+2. **`hdc fport rm` 必须拆成两个参数**：`rm tcp:8554 localabstract:xxx`。
+   传成一个带空格的字符串只会得到 `ruler is not exist`，规则实际没删掉 ——
+   这就是「切设备后还是上一台画面」的根因。
+3. **僵尸转发规则**：`fport ls` 里列着规则，但本地 `127.0.0.1:port` 根本不监听
+   （hdc server 和设备侧断开后留下的）。直接「复用」会导致视频连接被拒或连上就读到
+   EOF。本实现用「本地端口能否连上」作为判据，不可用就删掉重建。
+
+### 虚拟屏设备的 UI 补齐
+
+无屏设备上虚拟屏是后加的，SystemUI / 桌面都比它先启动：
+
+- **SystemUI**：开机时 `NavBarConfiguration` 取不到默认屏 → 窗口按 0x0 创建，
+  之后只监听 `display.on('change')`，而虚拟屏是 `add` 事件，永不重排。
+  重启 SystemUI 让它按真实分辨率重建。
+- **桌面**：`DisplayManager.createMainWindow()` 特意跳过默认屏，虚拟屏建好后
+  桌面不会在上面建主窗口，只剩一张壁纸。需要 `aa force-stop` 重启桌面。
+- **解锁**：SystemUI 起来后 keyguard 才真正生效，会盖住桌面，需要上滑解锁。
+
+判断锁屏状态**不要**用 WMS dump 里的 `ScreenLockWindow`（熄屏未锁时也会留在
+窗口列表里），以 `ScreenlockService` 的 `screenLocked` 字段为准。
+
+### 屏幕方向与黑边（重要）
+
+设备端帧头里**没有** rotation 字段，方向只能从 `hidumper -s DisplayManagerService` 取。
+但 `Rotation` 字段**不能直接当作「画面需要转多少度」**，实测两台设备的表现完全不同：
+
+| 设备 | 屏幕 | Rotation | 编码帧 | 实际需要的处理 |
+|---|---|---|---|---|
+| com3k3321280036 | 1920×1080 | 0 | 1920×1080 | 不转，画面已正立 |
+| nantiandev1 | 1920×1200 | 3 (270°) | 1920×1200 | **逆时针 90°**（顺时针 270°）|
+
+nantiandev1 的特殊之处：编码帧是 1920×1200 的横画布，但真实内容只占中间
+**748×1198** 的竖条（两侧纯黑填充），且内容上下颠倒。直接整帧旋转会把黑边
+一起转过去，画面看起来「缩成一小块」。
+
+**处理顺序必须是「先裁黑边、再旋转」**：
+
+1. 在原始帧坐标系里检测连续纯黑的边（`LetterboxDetector`，扫描 NV12 的 Y 平面）
+2. 裁出内容区 748×1198
+3. 顺时针转 270° → 得到 1198×748 的正立画面
+
+这套逻辑在 `FrameRenderer.Render` 里，`LetterboxDetector` 做黑边检测。
+检测会缓存（尺寸不变就不重复扫），且黑边超过单边 45% 时放弃裁剪，
+避免把画面本身就有的深色区域误裁掉。
+
+> 坐标映射也必须用「裁剪+旋转后」的实际显示尺寸。用编码帧尺寸（1920×1200）
+> 算点击位置会整体错位，所以 `CastSession.TryRender` 每帧校正
+> `DeviceWidth/Height`。
+
+### 渲染
+
+- letterbox 等比缩放，**上限 1:1 不放大**（放大必然发虚）。
+- 复用同一个 `WriteableBitmap` 原地覆写，避免每帧分配。
+- Per-Monitor DPI Aware（`app.manifest` + `SetProcessDpiAwareness`），
+  高分屏下按物理像素渲染。
+- **窗口尺寸按 DPI 换算**。WPF 的 `Width/Height` 是逻辑像素，物理像素 =
+  逻辑 × (DPI/96)。系统缩放 200% 时，1280×800 的屏幕只剩 640×400 逻辑像素可用；
+  写死 1120 宽会让窗口变成物理 2240 宽（屏幕的 1.75 倍），右侧的窗口按钮被完全
+  推到屏幕外 —— 表现为「最小化/最大化/关闭看不见」。所以启动时按
+  `SystemParameters.WorkArea` 收敛并居中。
+
+### 无边框窗口
+
+`WindowStyle="None"` 会丢掉全部原生窗口行为，需要自己补。这里踩了两个坑：
+
+**坑 1：四周出现一圈纯白 12px 边框**
+
+`WindowStyle=None` 时 DWM 仍会保留一圈"不可见边框"（用于缩放热区），
+当窗口背景是深色时它会合成成**纯白 (255,255,255)**。实测像素：
+
+```
+y=0..11  RGB=(255,255,255)   ← 白边，12 像素
+y=12     RGB=(32,32,32)      ← 实际内容
+```
+
+光去掉 XAML 里的 `BorderThickness` 是没用的，那圈边框是 DWM 画的。正确解法：
+
+1. `DwmExtendFrameIntoClientArea` 的 margins 全部设为 **-1**（"sheet of glass"），
+   表示整个客户区交给 DWM 合成 —— 之前传的是 1，DWM 才会保留那圈边框
+2. 拦截 **`WM_NCCALCSIZE`** 并返回 0，把非客户区压成 0，窗口没有系统标题栏和边框
+3. 拦截 `WM_NCACTIVATE` 返回 1，防止激活/失活时重画标题栏
+
+改完后再测像素：`y=0` 就是 `(31,31,31)` 标题栏色，白边彻底消失。
+
+**坑 2：标题栏里放控件后窗口拖不动**
+
+标题栏里要同时放标签、加号、窗口按钮，所以**不能**整个标题栏返回 `HTCAPTION`
+（否则这些控件全部点不动）；但如果整个返回 `HTCLIENT`，窗口又完全拖不动。
+
+解法是二者结合：`WM_NCHITTEST` 里对标题栏区域**先问宿主**该点是否落在交互控件上
+（`IsInteractivePoint` 回调，遍历标题栏里的 Button 和标签做矩形命中），
+落在控件上返回 `HTCLIENT` 放行给 WPF，落在空白处返回 `HTCAPTION` 交给系统拖动。
+这样拖动、双击最大化、Aero Snap、贴边全部由 DWM 原生完成，控件也正常工作。
+
+**其他需要补的原生行为：**
+
+- **边缘缩放**：`WM_NCHITTEST` 返回 `HTLEFT`/`HTTOP`/`HTTOPLEFT` 等
+- **最大化不盖任务栏**：`WM_GETMINMAXINFO` 按 `rcWork` 修正。注意用了
+  `WM_NCCALCSIZE=0` 之后窗口没有边框，**不能**再补偿 frame 宽度，否则会溢出屏幕
+
+### 窗口尺寸与 16:9
+
+窗口要「打开就正好 16:9 装满画面」，这里踩了两个坑：
+
+1. **WPF 的 `Width/Height` 是窗口外框尺寸，不是客户区**。直接设成 16:9 会让
+   画面区比 16:9 更扁（标题栏还要占 34px）。正确解法是解方程
+   `Height = contentW * 9/16 + captionH`。
+
+2. **改 `Width/Height` 会被无边框窗口的尺寸同步干扰**，实测设 364 却得到 353。
+   最终方案是「量一次 → 修一次」迭代两轮，并且**同时**设置 WPF 属性（逻辑像素）
+   和 `SetWindowPos`（物理像素），两者数值等价，避免互相覆盖。
+
+3. **测量窗口尺寸时注意 DPI 虚拟化**。PowerShell 不是 DPI aware 进程，
+   它调 `GetWindowRect` 拿到的是逻辑值（1187×707），而实际物理尺寸是
+   2354×1404。验证时要用 `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`
+   或直接 `PrintWindow` 截图看像素尺寸。
+
+### 输入
+
+- 鼠标事件挂在**透明 Border**上而不是 Image —— Image 在 Source 为 null 或
+  像素透明处不参与命中测试，事件挂上去会「点不动」。
+- 键盘映射到 OHOS MMI KeyCode（2000+ 编号，与 Android 完全不同）。
+  修饰键作为普通键走 DOWN/UP 序列，组合键才能生效。
+- 切标签 / 窗口失焦时自动释放所有按下的键，避免设备端卡键。
+
+### 设备下拉为什么用 Popup 不用 ContextMenu
+
+ContextMenu 是独立弹出窗口，会抢键盘焦点，和「按键转发给设备」互相打架；
+把 MenuItem 样式套到 Separator 上还会直接抛 `InvalidOperationException` 导致
+菜单弹不出来。改用 `Popup` + 手工构建列表项，行为完全可控。
+
+另外 `StaysOpen` 必须是 `True`：设 `False` 时，点击触发它的「+」按钮本身会被
+判定为「点到外面」，Popup 立刻关闭 —— 表现就是「点了 + 什么都没出现」。
+
+## 为什么是 60 MB（以及怎么变小）
+
+**先说结论：这 60 MB 里，自己的代码只有 0.26 MB，其余全是 .NET + WPF 运行时。**
+
+实测构成（自包含目录版，未压缩 145 MB）：
+
+| 组成 | 体积 | 说明 |
+|---|---|---|
+| `System.*` 运行时程序集 | 74.9 MB | .NET 基础类库 |
+| WPF（Presentation*/WindowsBase） | 39.0 MB | 界面框架 |
+| 原生运行时（clrjit/coreclr/hostfxr） | 10.5 MB | JIT、GC、宿主 |
+| 其他 | 20.9 MB | 诊断、WinRT 互操作等 |
+| **本项目代码** | **0.26 MB** | `OhScrcpyDesktop.dll`（188 KB） |
+
+单文件 + Deflate 压缩后 ≈ **61 MB**（压缩率约 42%）。
+
+### 为什么不能更小
+
+1. **WPF 不支持裁剪**。`-p:PublishTrimmed=true` 直接报错：
+   ```
+   error NETSDK1168: 启用剪裁时，不支持或不推荐使用 WPF。
+   ```
+   这是 .NET 官方硬限制（WPF 大量使用反射，裁剪会切掉运行时需要的类型）。
+   对比：同样空的 WinForms 程序自包含单文件是 **52 MB**，WPF 是 61 MB ——
+   也就是说换成 WinForms 也只省 9 MB，量级不变。
+
+2. **裁剪属性对 WPF 基本无效**。试过 `InvariantGlobalization`、
+   `EventSourceSupport=false`、`UseSystemResourceKeys` 等一整套，体积反而从
+   61 MB 涨到 64 MB（部分选项会改变资源打包方式）。
+
+3. **不能去掉 `IncludeAllContentForSelfExtract`**。删掉后体积几乎不变，但启动
+   直接崩溃（WPF 找不到 `DirectWriteForwarder.dll`）。这是 WPF 单文件的必需项。
+
+### 所以提供了两个版本
+
+| 版本 | 体积 | 需要 .NET 运行时 | 适用场景 |
+|---|---|---|---|
+| `dist\OhScrcpyDesktop.exe` | **64 MB** | ❌ 不需要 | 分发、拷给别人用 |
+| `dist\lite\OhScrcpyDesktop.exe` | **333 KB** | ✅ 需 .NET 11 桌面运行时 | 自己机器、已经装了 SDK/运行时 |
+
+**如果只是自己用，`dist\lite\` 就够**——你本机装了 .NET 11 SDK，直接跑 333 KB
+的那个即可，功能完全相同。
+
+如果要给别人用又嫌大，让对方先装
+[.NET 11 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/11.0)（约 60 MB），
+之后发 333 KB 的 exe 就行 —— 反正运行时只装一次。
+
+## 构建
+
+在仓库根目录执行（`desktop\build.ps1` 会自动找 SDK，依次尝试
+`-DotnetRoot` 参数、`$env:DOTNET_ROOT`、PATH、`C:\Program Files\dotnet`）：
+
+```powershell
+# 两个版本都构建
+powershell -ExecutionPolicy Bypass -File desktop\build.ps1
+
+# 只构建精简版（编译快，适合本机自用）
+powershell -ExecutionPolicy Bypass -File desktop\build.ps1 -Lite
+
+# 只构建自包含便携版
+powershell -ExecutionPolicy Bypass -File desktop\build.ps1 -Portable
+
+# 保留 obj/bin 中间产物，便于排查编译问题
+powershell -ExecutionPolicy Bypass -File desktop\build.ps1 -KeepBuild
+```
+
+> ⚠ 框架依赖模式必须显式设 `EnableCompressionInSingleFile=false`，
+> 否则报 `NETSDK1176: 仅在发布独立应用程序时才支持在单个文件捆绑包中进行压缩`。
+> 构建脚本已处理这一项。
+
+产物内嵌设备端 riscv64 二进制，无需额外文件。
+
+## 可选参数（一般用不到）
+
+```
+-v, --verbose          详细日志
+    --log <file>       日志写入文件
+    --server-args <s>  追加设备端编码参数，如 "-b 20000000 -i 500"
+    --decode-threads <n>
+                       ffmpeg 解码线程数（默认 1）
+    --no-ui-restart    虚拟屏设备上也【不】自动重启 SystemUI/桌面
+    --hdc <path>       指定 hdc 路径（默认走 PATH）
+    --server-bin <p>   指定设备端二进制（默认用内嵌资源）
+    --keep-esc         把 Esc 发给设备
+-h, --help             帮助
+```
+
+## 依赖
+
+- **ffmpeg**：放在 exe 同目录、或加入 PATH、或设 `OHSCRCPY_FFMPEG` 环境变量。
+- **hdc**：默认走 PATH，可用 `--hdc <path>` 指定。
+
+## 与 Python 版的差异
+
+| | Python 版 | 本版 |
+|---|---|---|
+| 界面 | pygame 单窗口 | Windows Terminal 风格多标签 |
+| 选设备 | `-t` 命令行参数 | 点「+」下拉选择 |
+| 运行时 | Python + numpy + pygame | 无（自包含 exe） |
+| 解码 | ffmpeg 子进程 | ffmpeg 子进程（相同策略） |
+| 协议 | 29 字节头（文档值） | **25 字节头（真机验证值）** |
+| 输入 | 鼠标事件 | **触摸事件**（更可靠） |
+| 虚拟屏 UI 补齐 | ✅ | ✅ |
+| 多设备端口隔离 | ✅ | ✅ |
+| 僵尸转发规则自愈 | ❌ | ✅ |
+| 多设备同时投屏 | 需开多个进程 | **一个窗口多个标签** |

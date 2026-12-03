@@ -2,3 +2,11 @@ __pycache__/
 *.pyc
 dist/
 build/
+
+# ── .NET 桌面客户端（desktop/）──────────────────────────────────────────────
+# 构建中间产物与编译输出，不入库
+desktop/obj/
+desktop/bin/
+*.user
+*.suo
+.vs/
