@@ -121,8 +121,36 @@ internal sealed class WindowChromeHelper
             case WM_NCCALCSIZE:
                 // 让非客户区为 0：整块窗口都是客户区，没有系统标题栏、没有边框，
                 // 也就没有那条白边。缩放热区仍由下面的 WM_NCHITTEST 提供。
+                //
+                // ⚠ Windows 10 与 11 的行为差异（实测 Win10 上标题栏会多出一截）：
+                //   返回 0 只是告诉系统「用默认的客户区矩形」，而默认矩形已经
+                //   扣掉了标题栏高度。Win11 的 DWM 对无边框窗口更宽容，看起来
+                //   正常；Win10 则会真的留出那段高度，导致内容被往下推。
+                //
+                //   正确做法是手动把客户区设为整个窗口矩形（wParam=TRUE 时
+                //   lParam 指向 NCCALCSIZE_PARAMS，其 rgrc[0] 是建议客户区，
+                //   改成整窗矩形后再返回 0 表示「我改过了，别再动」）。
                 if (wParam != IntPtr.Zero)
                 {
+                    var ps = Marshal.PtrToStructure<NCCALCSIZE_PARAMS>(lParam);
+                    // 保留系统给的位置（Left/Top），把右下角推到窗口边界
+                    int keepLeft = ps.rgrc0.Left;
+                    int keepTop = ps.rgrc0.Top;
+
+                    if (GetWindowRect(hwnd, out var wr))
+                    {
+                        ps.rgrc0.Left = wr.Left;
+                        ps.rgrc0.Top = wr.Top;
+                        ps.rgrc0.Right = wr.Right;
+                        ps.rgrc0.Bottom = wr.Bottom;
+                    }
+                    else
+                    {
+                        ps.rgrc0.Left = keepLeft;
+                        ps.rgrc0.Top = keepTop;
+                    }
+
+                    Marshal.StructureToPtr(ps, lParam, false);
                     handled = true;
                     return IntPtr.Zero;
                 }
@@ -149,6 +177,15 @@ internal sealed class WindowChromeHelper
                 break;
         }
         return IntPtr.Zero;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NCCALCSIZE_PARAMS
+    {
+        public RECT rgrc0;
+        public RECT rgrc1;
+        public RECT rgrc2;
+        public IntPtr lppos;
     }
 
     private int HitTest(IntPtr hwnd, IntPtr lParam)

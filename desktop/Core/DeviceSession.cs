@@ -426,7 +426,9 @@ internal sealed class DeviceSession : IDisposable
         }
 
         // 1) exe 同目录下的同名文件优先（便于替换调试）
-        string exeDir = AppContext.BaseDirectory;
+        // 用 AppPaths.ExeDir 而不是 AppContext.BaseDirectory ——
+        // 单文件发布时后者是解压临时目录，用户放旁边的二进制永远找不到。
+        string exeDir = AppPaths.ExeDir;
         foreach (var name in new[] { Proto.ServerBin, Proto.ServerBin + "-com260" })
         {
             string candidate = Path.Combine(exeDir, name);

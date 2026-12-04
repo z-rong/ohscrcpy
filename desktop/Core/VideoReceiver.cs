@@ -58,6 +58,11 @@ internal sealed class VideoReceiver : IDisposable
     public event Action? FirstDataReceived;
     /// <summary>解码器就绪（可以开始渲染）。</summary>
     public event Action<FfmpegDecoder>? DecoderReady;
+    /// <summary>
+    /// 无法恢复的错误（如找不到 ffmpeg）。参数是给用户看的说明。
+    /// 与普通网络错误不同 —— 那类会自动重连，这类必须显式告知用户。
+    /// </summary>
+    public event Action<string>? Failed;
 
     public FfmpegDecoder? Decoder => _decoder;
     public RotationState CurrentRotation => _rotation;
@@ -102,6 +107,27 @@ internal sealed class VideoReceiver : IDisposable
                     SleepInterruptible(3000);
                 }
             }
+            catch (OhScrcpyException ex)
+            {
+                // 配置类错误（最常见：找不到 ffmpeg）。这类问题重试也不会好，
+                // 必须让用户看见 —— 之前这里没有 catch，异常直接穿透线程，
+                // 线程静默死亡：日志停在「编码分辨率」一行，界面上永远黑屏，
+                // 也没有任何错误提示，非常难排查。
+                Log.Error($"[video] {ex.Message}");
+                Failed?.Invoke(ex.Message);
+                if (_running)
+                {
+                    // 不退出循环：用户装好 ffmpeg 后仍有机会恢复（每 5 秒重试）
+                    SleepInterruptible(5000);
+                }
+            }
+            catch (Exception ex)
+            {
+                // 其他未预料的异常也要记下来，不能让线程无声消失
+                Log.Error($"[video] 接收线程异常终止: {ex.GetType().Name}: {ex.Message}");
+                Failed?.Invoke(ex.Message);
+                if (_running) SleepInterruptible(5000);
+            }
             finally
             {
                 CleanupConnection();
@@ -134,7 +160,7 @@ internal sealed class VideoReceiver : IDisposable
 
         CodedWidth = header.Width;
         CodedHeight = header.Height;
-        UpdateRotation(header.Width, header.Height, 0);
+        UpdateRotation(header.Width, header.Height, header.Rotation);
 
         _firstDataReceived = true;
         _firstData.Set();
@@ -176,13 +202,16 @@ internal sealed class VideoReceiver : IDisposable
                 if (header.Magic != Proto.FrameMagic || header.Size <= 0 || header.Size > Proto.MaxNaluSize)
                     throw new ConnectionError($"NALU 异常（magic=0x{header.Magic:X8} size={header.Size}），重连");
 
-                // 编码分辨率可能在运行中变化（服务端重建编码器时）
+                // 编码分辨率或旋转角可能在运行中变化（服务端重建编码器 / 设备转屏时）
                 if (header.Width > 0 && header.Height > 0 &&
-                    (header.Width != _rotation.CodedWidth || header.Height != _rotation.CodedHeight))
+                    (header.Width != _rotation.CodedWidth ||
+                     header.Height != _rotation.CodedHeight ||
+                     header.Rotation != _rotation.Rotation))
                 {
-                    Log.Info($"[video] 编码分辨率变化: " +
-                             $"{_rotation.CodedWidth}x{_rotation.CodedHeight} -> {header.Width}x{header.Height}");
-                    UpdateRotation(header.Width, header.Height, 0);
+                    Log.Info($"[video] 编码参数变化: " +
+                             $"{_rotation.CodedWidth}x{_rotation.CodedHeight}@{_rotation.Rotation}°" +
+                             $" -> {header.Width}x{header.Height}@{header.Rotation}°");
+                    UpdateRotation(header.Width, header.Height, header.Rotation);
                 }
                 CodedWidth = header.Width;
                 CodedHeight = header.Height;
@@ -279,7 +308,16 @@ internal sealed class VideoReceiver : IDisposable
     }
 }
 
-/// <summary>ffmpeg 可执行文件定位：exe 同目录 → PATH → 常见安装位置。</summary>
+/// <summary>
+/// ffmpeg 可执行文件定位。
+///
+/// 查找顺序（越靠前优先级越高）：
+///   0. 内嵌资源 —— 构建时带了 ffmpeg 就直接用，目标机器零配置
+///   1. OHSCRCPY_FFMPEG 环境变量 —— 便于调试时替换别的版本
+///   2. exe 同目录的 ffmpeg.exe —— 分发时想单独更新 ffmpeg 也方便
+///   3. PATH
+///   4. 常见安装位置
+/// </summary>
 internal static class FfmpegLocator
 {
     private static string? _cached;
@@ -288,13 +326,19 @@ internal static class FfmpegLocator
     {
         if (_cached is not null) return _cached;
 
+        // 0) 内嵌 ffmpeg（随 exe 分发，新机器开箱即用）
+        var embedded = EmbeddedAssets.ExtractFfmpeg();
+        if (embedded is not null) return _cached = embedded;
+
         // 1) 可配置路径优先（设置里指定）
         var configured = Environment.GetEnvironmentVariable("OHSCRCPY_FFMPEG");
         if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured))
             return _cached = configured;
 
         // 2) exe 同目录（便于分发时自带 ffmpeg.exe）
-        string local = Path.Combine(AppContext.BaseDirectory, "ffmpeg.exe");
+        // 用 AppPaths.ExeDir 而不是 AppContext.BaseDirectory ——
+        // 单文件发布时后者是解压临时目录，用户放旁边的 ffmpeg 永远找不到。
+        string local = Path.Combine(AppPaths.ExeDir, "ffmpeg.exe");
         if (File.Exists(local)) return _cached = local;
 
         // 3) PATH
@@ -313,10 +357,13 @@ internal static class FfmpegLocator
         }
 
         throw new OhScrcpyException(
-            "找不到 ffmpeg。请任选一种方式：\n" +
-            "  · 把 ffmpeg.exe 放到本程序同目录\n" +
-            "  · 把 ffmpeg 加入系统 PATH\n" +
-            "  · 设置环境变量 OHSCRCPY_FFMPEG 指向 ffmpeg.exe");
+            "找不到 ffmpeg，无法解码画面。\n\n" +
+            "这个版本没有内嵌 ffmpeg（精简构建）。任选一种方式解决：\n" +
+            "  1. 把 ffmpeg.exe 放到本程序同目录（最简单）\n" +
+            "  2. 把 ffmpeg 所在目录加入系统 PATH\n" +
+            "  3. 设置环境变量 OHSCRCPY_FFMPEG 指向 ffmpeg.exe\n\n" +
+            "或者改用内嵌 ffmpeg 的完整版（体积较大但零配置）。\n" +
+            "下载：https://www.gyan.dev/ffmpeg/builds/ （选 release-essentials）");
     }
 
     private static string? FindOnPath(string fileName)

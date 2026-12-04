@@ -165,6 +165,7 @@ public sealed class CastSession : INotifyPropertyChanged, IDisposable
             receiver.FirstDataReceived += OnFirstData;
             receiver.DecoderReady += OnDecoderReady;
             receiver.ResolutionChanged += OnResolutionChanged;
+            receiver.Failed += OnReceiverFailed;
             _receiver = receiver;
             receiver.Start();
 
@@ -181,7 +182,7 @@ public sealed class CastSession : INotifyPropertyChanged, IDisposable
 
             if (token.IsCancellationRequested) return;
 
-            // 4) 屏幕方向：设备端帧头里没有 rotation 字段，只能问系统
+            // 4) 屏幕方向：优先用帧头下发的 rotation，DMS 轮询只在帧头为 0 时兜底
             StartRotationPolling(token);
         }
         catch (OperationCanceledException)
@@ -196,6 +197,15 @@ public sealed class CastSession : INotifyPropertyChanged, IDisposable
         }
     }
 
+    /// <summary>
+    /// 屏幕方向来源。
+    ///
+    /// 首选**帧头里的 rotation**：设备端每帧都下发这个字段（server.cpp 的
+    /// NaluHeader），它已经是服务端根据 DMS 算好的「相对正立方向的角度」，
+    /// 比客户端自己推断可靠得多。
+    ///
+    /// DMS 轮询保留为兜底：老版本设备端二进制可能下发 0，这时只能问系统。
+    /// </summary>
     private void StartRotationPolling(CancellationToken token)
     {
         if (Interlocked.Exchange(ref _rotationWorkerRunning, 1) == 1) return;
@@ -209,18 +219,29 @@ public sealed class CastSession : INotifyPropertyChanged, IDisposable
                     var device = _device;
                     if (device is null) break;
 
-                    var display = device.QueryDisplay();
-                    // 只有「编码帧方向与屏幕方向真的不一致」时才旋转。
-                    // 不能直接套 Rotation 字段：nantiandev1 的 Rotation=3 但画面本来
-                    // 就是正的，套上去会把画面转倒并缩小（见 DeviceSession.QueryDisplay 注释）。
-                    int rot = DeviceSession.ResolveRotation(CodedWidth, CodedHeight, display);
+                    int rot;
+                    string source;
+
+                    // 优先用帧头下发的 rotation（已经在 _headerRotation 里）
+                    int headerRot = _headerRotation;
+                    if (headerRot != 0)
+                    {
+                        rot = headerRot;
+                        source = "帧头";
+                    }
+                    else
+                    {
+                        // 帧头没给（老版本二进制）：退化为查询 DMS
+                        var display = device.QueryDisplay();
+                        rot = DeviceSession.ResolveRotation(CodedWidth, CodedHeight, display);
+                        source = $"DMS Rotation={display.Rotation}";
+                    }
 
                     if (rot != _rotation)
                     {
                         _rotation = rot;
                         Log.Info($"[session:{Serial}] 画面方向: {rot}° " +
-                                 $"(编码 {CodedWidth}x{CodedHeight}, 屏幕 {display.Width}x{display.Height}, " +
-                                 $"Rotation={display.Rotation})");
+                                 $"(来源 {source}, 编码 {CodedWidth}x{CodedHeight})");
                         OnPropertyChanged(nameof(Rotation));
                     }
 
@@ -232,6 +253,9 @@ public sealed class CastSession : INotifyPropertyChanged, IDisposable
             finally { Interlocked.Exchange(ref _rotationWorkerRunning, 0); }
         }, token);
     }
+
+    /// <summary>最近一次从帧头收到的旋转角（0/90/180/270）。</summary>
+    private volatile int _headerRotation;
 
     // ── 接收器事件 ───────────────────────────────────────────────────────────
     private void OnFirstData()
@@ -248,7 +272,11 @@ public sealed class CastSession : INotifyPropertyChanged, IDisposable
         // 让日志/界面误报解码方式。
         var timer = new System.Threading.Timer(_ =>
         {
-            try { decoder.ConfirmDecodeMode(); }
+            try
+            {
+                decoder.ConfirmDecodeMode();
+                decoder.ReportHardwareStatus();
+            }
             catch (ObjectDisposedException) { /* 解码器已关闭，忽略 */ }
         }, null, 1200, System.Threading.Timeout.Infinite);
 
@@ -259,10 +287,43 @@ public sealed class CastSession : INotifyPropertyChanged, IDisposable
 
     private System.Threading.Timer? _decodeModeTimer;
 
+    /// <summary>
+    /// 接收线程报上来的无法恢复错误（如找不到 ffmpeg）。
+    ///
+    /// 这类错误以前会作为未捕获异常让线程静默死亡：日志停在「编码分辨率」，
+    /// 界面永远是黑的，用户完全不知道发生了什么。现在改成把错误显示在标签上，
+    /// 至少能看出「是缺 ffmpeg」而不是「程序坏了」。
+    /// </summary>
+    private void OnReceiverFailed(string message)
+    {
+        // 可能来自后台线程，切到 UI 线程更新绑定属性
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher is not null && !dispatcher.CheckAccess())
+        {
+            dispatcher.BeginInvoke(new Action(() => OnReceiverFailed(message)));
+            return;
+        }
+
+        ErrorDetail = message;
+        SetState(message, SessionState.Error);
+    }
+
     private void OnResolutionChanged(RotationState state)
     {
         CodedWidth = state.CodedWidth;
         CodedHeight = state.CodedHeight;
+
+        // 设备端每帧下发的旋转角，优先于 DMS 轮询的结果
+        _headerRotation = state.Rotation;
+
+        // 帧头给了非零旋转角时立刻采用，不用等下一轮 DMS 轮询
+        if (state.Rotation != 0 && state.Rotation != _rotation)
+        {
+            _rotation = state.Rotation;
+            Log.Info($"[session:{Serial}] 画面方向: {state.Rotation}° (来源 帧头, " +
+                     $"编码 {state.CodedWidth}x{state.CodedHeight})");
+            OnPropertyChanged(nameof(Rotation));
+        }
 
         // 只有在还没出过画面时才用「编码尺寸推测值」兜底；
         // 一旦开始渲染，DeviceWidth/Height 会由 TryRender 按实际显示尺寸校正，
@@ -377,6 +438,7 @@ public sealed class CastSession : INotifyPropertyChanged, IDisposable
             receiver.FirstDataReceived -= OnFirstData;
             receiver.DecoderReady -= OnDecoderReady;
             receiver.ResolutionChanged -= OnResolutionChanged;
+            receiver.Failed -= OnReceiverFailed;
             try { receiver.Dispose(); } catch (Exception ex) { Log.Debug("[session] 释放接收器: " + ex.Message); }
         }
 

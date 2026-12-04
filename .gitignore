@@ -10,3 +10,7 @@ desktop/bin/
 *.user
 *.suo
 .vs/
+
+# 运行日志（默认写在 exe 同目录）
+ohscrcpy.log
+desktop/ohscrcpy.log

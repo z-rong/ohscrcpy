@@ -70,9 +70,9 @@ public sealed class FrameRenderer : IDisposable
     {
         if (frame.Width <= 0 || frame.Height <= 0) return;
 
-        // 1) 检测黑边（NV12 才有 Y 平面可直接扫；BGRA 走保守路径不裁）
+        // 1) 检测黑边（YUV 系列都能直接扫 Y 平面；BGRA 走保守路径不裁）
         var crop = new LetterboxDetector.CropRect(0, 0, frame.Width, frame.Height);
-        if (frame.Mode == DecodeMode.Nv12)
+        if (frame.Mode == DecodeMode.Yuv420p || frame.Mode == DecodeMode.Nv12)
         {
             crop = ResolveCrop(frame);
         }
@@ -87,9 +87,12 @@ public sealed class FrameRenderer : IDisposable
         EnsureBitmap(displayW, displayH);
         if (_bitmap is null) return;
 
-        byte[] bgra = frame.Mode == DecodeMode.Nv12
-            ? Nv12ToBgra(frame, crop, rot, displayW, displayH)
-            : RotateBgra(frame, rot, displayW, displayH);
+        byte[] bgra = frame.Mode switch
+        {
+            DecodeMode.Yuv420p => Yuv420pToBgra(frame, crop, rot, displayW, displayH),
+            DecodeMode.Nv12 => Nv12ToBgra(frame, crop, rot, displayW, displayH),
+            _ => RotateBgra(frame, rot, displayW, displayH)
+        };
 
         _bitmap.WritePixels(new Int32Rect(0, 0, displayW, displayH), bgra, displayW * 4, 0);
     }
@@ -227,6 +230,83 @@ public sealed class FrameRenderer : IDisposable
                 {
                     U = src[uvIndex] - 128;
                     V = src[uvIndex + 1] - 128;
+                }
+
+                int c = Y - 16;
+                int r = (298 * c + 409 * V + 128) >> 8;
+                int g = (298 * c - 100 * U - 208 * V + 128) >> 8;
+                int b = (298 * c + 516 * U + 128) >> 8;
+
+                // 在「裁剪后」的坐标系里旋转
+                Map(rot, cx, cy, cropW, cropH, out int dx, out int dy);
+                int o = (dy * outW + dx) * 4;
+                if (o < 0 || o + 3 >= dst.Length) continue;
+
+                dst[o] = Clamp(b);
+                dst[o + 1] = Clamp(g);
+                dst[o + 2] = Clamp(r);
+                dst[o + 3] = 255;
+            }
+        }
+        return dst;
+    }
+
+    /// <summary>
+    /// YUV420P → BGRA（三平面：Y 全尺寸，U/V 各四分之一尺寸）。
+    ///
+    /// 这是 h264 解码器的**原生输出格式**，用它可以让 ffmpeg 完全不做像素
+    /// 格式转换 —— 也就不需要 swscale 和 scale 滤镜，frozen 体积能做到 2.5 MB
+    /// （相比带 swscale 的完整构建 111 MB）。
+    ///
+    /// 平面布局（width=w, height=h）：
+    ///   Y: [0, w*h)
+    ///   U: [w*h, w*h + w*h/4)
+    ///   V: [w*h + w*h/4, w*h + w*h/2)
+    /// 每个 U/V 样本覆盖 2×2 个像素。
+    /// </summary>
+    private byte[] Yuv420pToBgra(FfmpegDecoder.DecodedFrame frame,
+        LetterboxDetector.CropRect crop, int rot, int outW, int outH)
+    {
+        int w = frame.Width, h = frame.Height;
+        var src = frame.Buffer;
+        int ySize = w * h;
+        int uvW = (w + 1) / 2;
+        int uvH = (h + 1) / 2;
+        int uOffset = ySize;
+        int vOffset = ySize + uvW * uvH;
+
+        int need = outW * outH * 4;
+        if (_scratch is null || _scratch.Length < need) _scratch = new byte[need];
+        var dst = _scratch;
+        Array.Clear(dst, 0, need);
+
+        int cropW = crop.Width, cropH = crop.Height;
+
+        for (int cy = 0; cy < cropH; cy++)
+        {
+            int y = crop.Y + cy;
+            if (y < 0 || y >= h) continue;
+
+            int rowY = y * w;
+            // 色度平面按 2×2 采样：同一个 rowUv 供两行像素复用
+            int rowUv = (y >> 1) * uvW;
+
+            for (int cx = 0; cx < cropW; cx++)
+            {
+                int x = crop.X + cx;
+                if (x < 0 || x >= w) continue;
+
+                int yIndex = rowY + x;
+                if (yIndex >= src.Length) continue;
+
+                int Y = src[yIndex];
+
+                int uvIndex = rowUv + (x >> 1);
+                int U = 0, V = 0;
+                if (uvIndex < src.Length)
+                {
+                    U = src[uOffset + uvIndex] - 128;
+                    V = src[vOffset + uvIndex] - 128;
                 }
 
                 int c = Y - 16;

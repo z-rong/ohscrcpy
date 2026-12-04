@@ -10,9 +10,23 @@ namespace OhScrcpyDesktop;
 /// <summary>解码模式：决定 ffmpeg 的输出像素格式。</summary>
 public enum DecodeMode
 {
-    /// <summary>NV12（YUV420p 半平面）：原生解码输出，不做颜色转换，最省 CPU。</summary>
+    /// <summary>
+    /// YUV420P（三平面）：**h264 解码器的原生输出格式**。
+    ///
+    /// 这是首选模式：ffmpeg 拿到什么就吐什么，完全不需要像素格式转换，
+    /// 因而裁剪版 ffmpeg 可以不带 swscale 和 scale 滤镜（体积从 111 MB
+    /// 降到 2.5 MB）。C# 侧本来就要做 YUV→BGRA，多读一个 U/V 平面而已，
+    /// 代价可以忽略。
+    /// </summary>
+    Yuv420p,
+
+    /// <summary>
+    /// NV12（YUV420 半平面）：需要 ffmpeg 用 scale 滤镜做格式转换，
+    /// 因此要求 ffmpeg 带 swscale。只在特殊情况下用于对照验证。
+    /// </summary>
     Nv12,
-    /// <summary>BGRA：让 ffmpeg 完成 YUV→RGB，WPF 可直接喂 BitmapSource。</summary>
+
+    /// <summary>BGRA：让 ffmpeg 完成 YUV→RGB，需要 swscale，同样要求完整 ffmpeg。</summary>
     Bgra
 }
 
@@ -22,8 +36,9 @@ public enum DecodeMode
 ///
 /// 设计要点：
 ///  · 只保留「最新」帧：解码快于渲染时旧帧直接丢弃，保证低延迟、不累积。
-///  · 先试 NV12（原生格式），若 ffmpeg 报错则自动降级为 bgra 重试；
-///    两条路都失败才算失败。这样在硬解/软解、不同 ffmpeg 构建间都能工作。
+///  · 默认用 YUV420P（解码器原生格式），这样 ffmpeg 无需任何滤镜，
+///    可以内嵌一个只有 h264 解码器的 2.5 MB 精简构建。
+///  · 若 YUV420P 失败会依次退到 NV12、BGRA（要求 ffmpeg 功能完整）。
 ///  · 硬件加速由 ffmpeg 自行协商（-hwaccel auto），失败会自动回退软解，
 ///    不需要我们判断；日志里解析 pix_fmt 仅供 UI 展示实际解码方式。
 /// </summary>
@@ -47,7 +62,7 @@ public sealed class FfmpegDecoder : IDisposable
     public int FrameWidth { get; private set; }
     public int FrameHeight { get; private set; }
     public int FrameStride { get; private set; }
-    public DecodeMode Mode { get; private set; } = DecodeMode.Nv12;
+    public DecodeMode Mode { get; private set; } = DecodeMode.Yuv420p;
     public bool IsHardwareAccelerated { get; private set; }
     public string PixelFormat { get; private set; } = "";
 
@@ -84,7 +99,7 @@ public sealed class FfmpegDecoder : IDisposable
     /// 启动 ffmpeg。codedWidth/codedHeight 来自首个 NALU 的帧头，
     /// 提前告诉 ffmpeg 可以省掉探测阶段，显著降低首帧延迟。
     /// </summary>
-    public void Start(int codedWidth, int codedHeight, int fps, DecodeMode mode = DecodeMode.Nv12)
+    public void Start(int codedWidth, int codedHeight, int fps, DecodeMode mode = DecodeMode.Yuv420p)
     {
         Mode = mode;
         FrameWidth = codedWidth;
@@ -93,9 +108,15 @@ public sealed class FfmpegDecoder : IDisposable
 
         string? lastError = null;
 
-        // 依次尝试：请求的模式 → 另一个模式。
-        // NV12 优先（原生、省 CPU）；若 ffmpeg 不支持/输出异常则退到 bgra。
-        foreach (var attempt in new[] { mode, mode == DecodeMode.Nv12 ? DecodeMode.Bgra : DecodeMode.Nv12 })
+        // 依次降级尝试。YUV420P 是解码器原生格式（不需要 swscale），优先；
+        // 不行再试 NV12、BGRA（这两个要 ffmpeg 带 swscale + scale 滤镜）。
+        var attempts = new List<DecodeMode> { mode };
+        foreach (var m in new[] { DecodeMode.Yuv420p, DecodeMode.Nv12, DecodeMode.Bgra })
+        {
+            if (!attempts.Contains(m)) attempts.Add(m);
+        }
+
+        foreach (var attempt in attempts)
         {
             try
             {
@@ -132,8 +153,14 @@ public sealed class FfmpegDecoder : IDisposable
 
     private void StartCore(int codedWidth, int codedHeight, int fps, DecodeMode mode)
     {
-        string pixFmt = mode == DecodeMode.Nv12 ? "nv12" : "bgra";
-        int outW = codedWidth & ~1;   // NV12 要求偶数宽高
+        string pixFmt = mode switch
+        {
+            DecodeMode.Yuv420p => "yuv420p",
+            DecodeMode.Nv12 => "nv12",
+            _ => "bgra"
+        };
+
+        int outW = codedWidth & ~1;   // YUV420 系列要求偶数宽高
         int outH = codedHeight & ~1;
         if (outW <= 0) outW = 2;
         if (outH <= 0) outH = 2;
@@ -153,14 +180,38 @@ public sealed class FfmpegDecoder : IDisposable
         a.Add("-hide_banner");
         a.Add("-loglevel"); a.Add(Log.Verbose ? "verbose" : "error");
         a.Add("-nostats");
-        // 低延迟输入：不做探测、不做缓冲、按 h264 裸流解析
-        a.Add("-fflags"); a.Add("nobuffer");
         a.Add("-flags"); a.Add("low_delay");
         a.Add("-flags2"); a.Add("+fast");
+
+        // ⚠ 不要加 `-fflags nobuffer`。
+        //
+        // 它让 ffmpeg 完全不缓冲输入，于是在 SPS/PPS 还没进到解码器时就开始
+        // 解析 slice，日志刷屏 `non-existing PPS 1 referenced` / `no frame!`，
+        // 最终**一帧都出不来**（实测 shihuan：输出 0 字节）。
+        //
+        // 根因与设备端的分帧方式有关：SPS/PPS 单独占一帧下发（server.cpp 把
+        // 缓存的 SPS/PPS 作为独立 NALU 推一次），flags 还不是关键帧；真正的
+        // IDR 在下一帧。nobuffer 会丢掉这个「参数集帧」。
+        //
+        // 低延迟不靠 nobuffer —— 我们自己在读取侧只保留最新帧，旧帧直接丢，
+        // 这才是延迟控制的关键。probesize 保持小值，让 ffmpeg 尽快开始输出。
         a.Add("-analyzeduration"); a.Add("0");
-        a.Add("-probesize"); a.Add("32");
-        // 硬件加速：自动协商，失败会退回软解
-        a.Add("-hwaccel"); a.Add("auto");
+        a.Add("-probesize"); a.Add("512");
+
+        // 硬件加速：显式指定 dxva2，不要用 `auto`。
+        //
+        // 实测结论（同一台机器、同一段 1080p 码流）：
+        //   -hwaccel auto    → 日志出现 dxva2_vld，硬解生效（但偶尔会选错）
+        //   -hwaccel dxva2   → dxva2_vld + "Using D3D9Ex device"，稳定生效 ✓
+        //   -hwaccel d3d11va → pix_fmt 仍是 yuv420p，**静默回退软解** ✗
+        //                       （不报错，只是变慢，极难发现）
+        //   -hwaccel 不加    → 纯软解
+        //
+        // 所以固定用 dxva2：从 Win7 起就有，兼容性最好。d3d11va 虽然更现代，
+        // 但在这台机器的驱动上不可用，且失败时没有任何提示。
+        // 硬解不可用时 ffmpeg 会自动退回软解（不会崩），ReportHardwareStatus
+        // 会在启动后把真实情况写进日志。
+        a.Add("-hwaccel"); a.Add("dxva2");
         a.Add("-threads"); a.Add(_decodeThreads.ToString());
         a.Add("-f"); a.Add("h264");
         a.Add("-i"); a.Add("pipe:0");
@@ -184,9 +235,9 @@ public sealed class FfmpegDecoder : IDisposable
         FrameWidth = outW;
         FrameHeight = outH;
         // 行步长（Stride）只描述一行像素的字节数：
-        //   NV12 → Y 平面一行 outW 字节；BGRA → outW*4 字节
-        // 整帧大小另算（NV12 额外多出半高的一整行 UV，共 1.5 倍）。
-        FrameStride = mode == DecodeMode.Nv12 ? outW : outW * 4;
+        //   YUV420P / NV12 → Y 平面一行 outW 字节；BGRA → outW*4 字节
+        // 整帧大小另算（YUV420 系列共 1.5 倍）。
+        FrameStride = mode == DecodeMode.Bgra ? outW * 4 : outW;
 
         Log.Info($"[ffmpeg] 已启动 pid={_proc.Id}，解码 {codedWidth}x{codedHeight} → " +
                  $"{ModeLabel(mode)}（线程 {_decodeThreads}）");
@@ -212,7 +263,12 @@ public sealed class FfmpegDecoder : IDisposable
         _stderrThread.Start();
     }
 
-    private static string ModeLabel(DecodeMode mode) => mode == DecodeMode.Nv12 ? "NV12" : "BGRA";
+    private static string ModeLabel(DecodeMode mode) => mode switch
+    {
+        DecodeMode.Yuv420p => "YUV420P",
+        DecodeMode.Nv12 => "NV12",
+        _ => "BGRA"
+    };
 
     private void ReadStderrLoop()
     {
@@ -285,8 +341,35 @@ public sealed class FfmpegDecoder : IDisposable
         if (line.Contains("Using auto hwaccel type", StringComparison.Ordinal))
             Log.Debug("[ffmpeg] " + line.Trim());
 
+        // 硬解设备初始化日志（d3d11va / dxva2）
+        if (line.Contains("Using D3D11", StringComparison.Ordinal) ||
+            line.Contains("Using D3D9", StringComparison.Ordinal))
+            Log.Debug("[ffmpeg] " + line.Trim());
+
         if (line.Contains("Failed setup for format", StringComparison.Ordinal))
             Log.Warn("[ffmpeg] 硬件加速初始化失败（已回退软解）: " + line.Trim());
+
+        // d3d11va 不可用（老系统 / 驱动问题）时明确提示，便于判断为什么卡顿
+        if (line.Contains("Device setup failed", StringComparison.Ordinal) ||
+            line.Contains("Failed to create device", StringComparison.Ordinal))
+            Log.Warn("[ffmpeg] 硬件解码设备创建失败（将回退软解，可能卡顿）: " + line.Trim());
+    }
+
+    /// <summary>
+    /// ffmpeg 已跑起来但硬解没生效时，补一条明确的警告。
+    ///
+    /// 为什么需要：`-hwaccel d3d11va` 在设备不可用时**不会报错**，ffmpeg 只是
+    /// 静默回退软解继续工作。用户看到的现象就是「画面卡顿」，而日志里一切正常，
+    /// 极难定位。这里在启动后检查一次实际像素格式，把真实情况写进日志。
+    /// </summary>
+    public void ReportHardwareStatus()
+    {
+        if (IsHardwareAccelerated)
+            Log.Info($"[ffmpeg] 硬件解码已启用（{PixelFormat}）");
+        else
+            Log.Warn($"[ffmpeg] 当前是软件解码（pix_fmt={PixelFormat}）—— " +
+                     "如果画面卡顿，通常是显卡驱动不支持 D3D11 硬解；" +
+                     "可尝试更新显卡驱动，或确认系统为 Windows 8 及以上。");
     }
 
     /// <summary>待确认的软件解码格式（等硬解探测结束后再落定）。</summary>
@@ -315,7 +398,8 @@ public sealed class FfmpegDecoder : IDisposable
         var stream = proc.StandardOutput.BaseStream;
 
         // 整帧字节数：NV12 = w*h*1.5（Y 平面 w*h + UV 平面 w*h/2）；BGRA = w*h*4
-        int bytesPerPixelTimes2 = mode == DecodeMode.Nv12 ? 3 : 8;
+        // 整帧字节数：YUV420P / NV12 = w*h*1.5；BGRA = w*h*4
+        int bytesPerPixelTimes2 = mode == DecodeMode.Bgra ? 8 : 3;
         int frameSize = width * height * bytesPerPixelTimes2 / 2;
         // 读缓冲按 4 字节对齐，避免非标准尺寸下 Read 到半平面
         frameSize = (frameSize + 3) & ~3;
@@ -351,7 +435,7 @@ public sealed class FfmpegDecoder : IDisposable
                 _lastFrameAt = DateTime.UtcNow;
                 var frame = new DecodedFrame(
                     buffer, width, height,
-                    mode == DecodeMode.Nv12 ? yStride : bgraStride,
+                    mode == DecodeMode.Bgra ? bgraStride : yStride,
                     mode, 0);
                 lock (_frameGate)
                 {

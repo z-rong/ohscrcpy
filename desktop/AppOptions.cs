@@ -40,9 +40,14 @@ public sealed class AppOptions
 
         直接在界面上操作：点击左上角「+」选择设备即可开始投屏，无需任何参数。
 
+        日志默认开启，写在程序同目录的 ohscrcpy.log。
+        遇到问题直接把这个文件发出来即可。
+
         可选参数（一般用不到）：
-          -v, --verbose          输出详细日志（排查问题用）
-              --log <file>       把日志写入文件
+          -v, --verbose          输出更详细的日志（含每帧/每条命令）
+              --log <file>       把日志写到指定文件（覆盖默认位置）
+              --log-dir <dir>    把日志写到指定目录（文件名仍为 ohscrcpy.log）
+              --no-log           关闭文件日志
               --server-args <s>  追加设备端编码参数，例如 "-b 20000000 -i 500"
               --decode-threads <n>
                                  ffmpeg 解码线程数（默认 1）
@@ -88,7 +93,19 @@ public sealed class AppOptions
                     break;
 
                 case "--log":
+                    // 覆盖默认日志路径（默认已经是 exe 同目录的 ohscrcpy.log）
                     Log.Startup(System.IO.Path.GetFullPath(Need(a)));
+                    break;
+
+                case "--no-log":
+                    // 关闭文件日志（默认是开启的）
+                    Log.Startup(Log.DisableFile);
+                    break;
+
+                case "--log-dir":
+                    // 指定日志目录，文件名仍用 ohscrcpy.log
+                    var dir = System.IO.Path.GetFullPath(Need(a));
+                    Log.Startup(System.IO.Path.Combine(dir, Log.DefaultFileName));
                     break;
 
                 case "--server-args":

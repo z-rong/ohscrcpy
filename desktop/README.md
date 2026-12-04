@@ -28,7 +28,7 @@ desktop/
 | `CastSession.cs` | 一个标签页的完整生命周期（连接、状态、渲染调度、旋转轮询） |
 | `DeviceSession.cs` | 设备侧准备：推二进制、建 fport、启动服务端、查询显示信息 |
 | `HdcRunner.cs` | hdc 命令封装 |
-| `VideoReceiver.cs` | TCP 接收视频流，按 25 字节帧头切分 NALU |
+| `VideoReceiver.cs` | TCP 接收视频流，按 29 字节帧头切分 NALU |
 | `FfmpegDecoder.cs` | ffmpeg 子进程解码，只保留最新帧 |
 | `FrameRenderer.cs` | NV12 → BGRA + 黑边裁剪 + 旋转，写入 WriteableBitmap |
 | `LetterboxDetector.cs` | 检测编码帧里的真实内容区（有些设备带黑边） |
@@ -161,11 +161,23 @@ LTSC 机器就坏），所以改用 ffmpeg 进程解码：兼容性最好，且 
 
 ## 关键实现要点
 
-### 线路协议（真机验证）
+### 线路协议（真机字节流验证）
 
-**帧头是 25 字节，不是 README 里写的 29 字节。** 早期文档多算了一个 `rotation`
-int32；多读 4 字节会把负载起始码 `00 00 00 01` 吞进帧头，从第二帧起整体错位，
-表现为 `magic` 随机、疯狂重连。
+**帧头是 29 字节**，与设备端 `server.cpp` 的 `NaluHeader` 结构体严格对应。
+
+> 曾经误判为 25 字节（以为没有 rotation 字段），结果每帧少读 4 字节，
+> 负载起始码 `00 00 00 01` 被吞进下一帧的帧头，从第二帧起整体错位 ——
+> 表现为 `magic` 变成 `0xC8E34A68` 之类的随机值并无限重连。
+> 用 `client/ohscrcpy` 发出的真实字节流核对后确认是 29 字节。
+
+真机抓到的前 29 字节（`client/ohscrcpy`，1920×1080）：
+
+```
+43 53 48 4F | 00 | 17 62 A7 DC 3A 56 00 00 | 20 00 00 00
+| 80 07 00 00 | 38 04 00 00 | 00 00 00 00
+magic        flags  pts (int64)              size=32
+width=1920                   height=1080    rotation=0
+```
 
 | 偏移 | 字段 | 类型 | 说明 |
 |---|---|---|---|
@@ -175,7 +187,11 @@ int32；多读 4 字节会把负载起始码 `00 00 00 01` 吞进帧头，从第
 | 13 | size | int32 | NALU 字节数（含负载内的起始码） |
 | 17 | width | int32 | 编码帧宽度 |
 | 21 | height | int32 | 编码帧高度 |
-| 25 | data | bytes | H.264 NALU（Annex-B） |
+| 25 | rotation | int32 | 画面相对正立方向的旋转角（0/90/180/270） |
+| 29 | data | bytes | H.264 NALU（Annex-B） |
+
+**rotation 用于转正画面**：设备端每帧下发这个字段，客户端优先用它；
+只有帧头给 0（老版本二进制）时才退化为查询 `hidumper -s DisplayManagerService`。
 
 控制消息：`0x01/0x02/0x03` 鼠标、`0x04` 滚轮、`0x11/0x12/0x13` 触摸、
 `0x21/0x22` 按键。
@@ -211,10 +227,46 @@ int32；多读 4 字节会把负载起始码 `00 00 00 01` 吞进帧头，从第
 判断锁屏状态**不要**用 WMS dump 里的 `ScreenLockWindow`（熄屏未锁时也会留在
 窗口列表里），以 `ScreenlockService` 的 `screenLocked` 字段为准。
 
+### ffmpeg 参数：不要加 `-fflags nobuffer`**这是个会让人黑屏且极难自查的坑。**
+
+`nobuffer` 让 ffmpeg 完全不缓冲输入，于是在 SPS/PPS 还没进到解码器时就开始
+解析 slice，日志刷屏：
+
+```
+[h264 @ ...] non-existing PPS 1 referenced
+[h264 @ ...] decode_slice_header error
+[h264 @ ...] no frame!
+Error while decoding stream #0:0: Invalid data found when processing input
+```
+
+结果**一帧都出不来**（实测 shihuan：输出 0 字节，界面全黑）。
+
+根因与设备端的分帧方式有关：`server.cpp` 把缓存的 SPS/PPS 作为**独立的一帧**
+先推一次，`flags` 还不是关键帧；真正的 IDR 在下一帧。`nobuffer` 会把这个
+「参数集帧」丢掉。
+
+注意这个坑**和 ffmpeg 是完整版还是精简版无关** —— 两个版本都会失败。
+偶尔能跑起来只是因为某些设备的第一帧恰好是 SPS+PPS+IDR 打包在一起。
+
+低延迟不靠 `nobuffer`：读取侧本来就只保留最新帧、旧帧直接丢弃，
+这才是延迟控制的关键。`probesize` 保持小值（512）让 ffmpeg 尽快开始输出即可。
+
+真机验证（修复后，三台设备各取 30 帧真实码流）：
+
+| 设备 | 编码分辨率 | 解码结果 |
+|---|---|---|
+| shihuan | 1920×1080 | 29 帧，无错误 |
+| nantiandev1 | 1200×1920 | 29 帧，无错误 |
+| 10.0.91.202:55555 | 1920×1080 | 29 帧，无错误 |
+
+（29 而非 30：首帧是 SPS/PPS 参数集，不产生画面，属正常）
+
 ### 屏幕方向与黑边（重要）
 
-设备端帧头里**没有** rotation 字段，方向只能从 `hidumper -s DisplayManagerService` 取。
-但 `Rotation` 字段**不能直接当作「画面需要转多少度」**，实测两台设备的表现完全不同：
+方向**优先用帧头的 rotation 字段**（设备端每帧下发）。只有帧头给 0（老版本
+二进制）时才退化为查询 `hidumper -s DisplayManagerService`。
+
+但 DMS 的 `Rotation` 字段**不能直接当作「画面需要转多少度」**，实测两台设备的表现完全不同：
 
 | 设备 | 屏幕 | Rotation | 编码帧 | 实际需要的处理 |
 |---|---|---|---|---|
@@ -256,7 +308,6 @@ nantiandev1 的特殊之处：编码帧是 1920×1200 的横画布，但真实�
 `WindowStyle="None"` 会丢掉全部原生窗口行为，需要自己补。这里踩了两个坑：
 
 **坑 1：四周出现一圈纯白 12px 边框**
-
 `WindowStyle=None` 时 DWM 仍会保留一圈"不可见边框"（用于缩放热区），
 当窗口背景是深色时它会合成成**纯白 (255,255,255)**。实测像素：
 
@@ -289,6 +340,28 @@ y=12     RGB=(32,32,32)      ← 实际内容
 - **边缘缩放**：`WM_NCHITTEST` 返回 `HTLEFT`/`HTTOP`/`HTTOPLEFT` 等
 - **最大化不盖任务栏**：`WM_GETMINMAXINFO` 按 `rcWork` 修正。注意用了
   `WM_NCCALCSIZE=0` 之后窗口没有边框，**不能**再补偿 frame 宽度，否则会溢出屏幕
+
+**坑 3：Windows 10 上标题栏高度不对（Win11 正常）**
+
+`WM_NCCALCSIZE` 直接 `return 0` 在 Win11 上看起来完美，但在 **Win10 上会真的
+留出系统标题栏那段高度**，导致内容整体下移、标题栏和画面之间多出一截。
+
+原因：返回 0 只是表示「用系统给的默认客户区矩形」，而那个矩形已经扣掉了标题栏。
+Win11 的 DWM 对无边框窗口更宽容，掩盖了这个问题。
+
+正确做法是在 `wParam != 0` 时手动把 `NCCALCSIZE_PARAMS.rgrc[0]` 改成整窗矩形
+（用 `GetWindowRect` 拿），改完再返回 0 —— 这样两个系统上都正确。
+
+```csharp
+var ps = Marshal.PtrToStructure<NCCALCSIZE_PARAMS>(lParam);
+if (GetWindowRect(hwnd, out var wr))
+{
+    ps.rgrc0.Left = wr.Left;  ps.rgrc0.Top = wr.Top;
+    ps.rgrc0.Right = wr.Right; ps.rgrc0.Bottom = wr.Bottom;
+}
+Marshal.StructureToPtr(ps, lParam, false);
+return IntPtr.Zero;
+```
 
 ### 窗口尺寸与 16:9
 
@@ -324,9 +397,9 @@ ContextMenu 是独立弹出窗口，会抢键盘焦点，和「按键转发给�
 另外 `StaysOpen` 必须是 `True`：设 `False` 时，点击触发它的「+」按钮本身会被
 判定为「点到外面」，Popup 立刻关闭 —— 表现就是「点了 + 什么都没出现」。
 
-## 为什么是 60 MB（以及怎么变小）
+## 为什么是 60 MB（运行时构成）
 
-**先说结论：这 60 MB 里，自己的代码只有 0.26 MB，其余全是 .NET + WPF 运行时。**
+**先说结论：这些体积里，自己的代码只有 0.26 MB，其余全是 .NET + WPF 运行时。**
 
 实测构成（自包含目录版，未压缩 145 MB）：
 
@@ -357,50 +430,131 @@ ContextMenu 是独立弹出窗口，会抢键盘焦点，和「按键转发给�
 3. **不能去掉 `IncludeAllContentForSelfExtract`**。删掉后体积几乎不变，但启动
    直接崩溃（WPF 找不到 `DirectWriteForwarder.dll`）。这是 WPF 单文件的必需项。
 
-### 所以提供了两个版本
+## 为什么是 65 MB（以及为什么这么小）
 
-| 版本 | 体积 | 需要 .NET 运行时 | 适用场景 |
-|---|---|---|---|
-| `dist\OhScrcpyDesktop.exe` | **64 MB** | ❌ 不需要 | 分发、拷给别人用 |
-| `dist\lite\OhScrcpyDesktop.exe` | **333 KB** | ✅ 需 .NET 11 桌面运行时 | 自己机器、已经装了 SDK/运行时 |
+**结论：一个单文件 exe，目标机器什么都不用装。** 66 MB 里绝大部分是 .NET 运行时和 WPF。
 
-**如果只是自己用，`dist\lite\` 就够**——你本机装了 .NET 11 SDK，直接跑 333 KB
-的那个即可，功能完全相同。
+### 体积构成
 
-如果要给别人用又嫌大，让对方先装
-[.NET 11 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/11.0)（约 60 MB），
-之后发 333 KB 的 exe 就行 —— 反正运行时只装一次。
+| 部分 | 大小 | 说明 |
+|---|---|---|
+| .NET 自包含运行时 | ~60 MB | System.* + WPF + 原生运行时，压完约 60 MB |
+| **ffmpeg（精简构建）** | **3.6 MB** | 只含 h264 解码器 + 硬解 + swscale，见下 |
+| 设备端 riscv64 二进制 | 0.08 MB | 运行时推送到设备 |
+| 本工程代码 | 0.35 MB | 30 个源文件 |
+| 图标 | 0.03 MB | 多尺寸 ico + png |
+
+### ffmpeg 为什么要自己裁剪编译
+
+官方发布的 ffmpeg.exe 是 **111 MB 全量构建** —— 290 个解码器、119 个编码器、
+533 个滤镜。而本项目只需要「h264 解码 + rawvideo 输出」，其余全部用不到。
+
+用 `build-minimal-ffmpeg.sh` 裁剪后：**111 MB → 3.6 MB**（降到 3.2%），
+而且**解码性能比完整版还略好**（单线程 271 vs 246 fps，裁剪后代码更紧凑）。
+
+```bash
+# 需要 MSYS2 UCRT64 环境
+pacman -S mingw-w64-ucrt-x86_64-clang make nasm
+bash desktop/build-minimal-ffmpeg.sh
+# 产物：desktop/Assets/ffmpeg.exe
+```
+
+裁剪的关键选择（每一条都是踩过坑的）：
+
+- `--disable-everything` 先全关，再逐个打开 `h264` 解码器、`h264` demuxer/parser、
+  `rawvideo` 输出、`file`/`pipe` 协议 —— 就这些。
+
+- **必须启用 `--enable-swscale --enable-avfilter --enable-filter=scale`**。
+
+  硬件解码（dxva2/d3d11va）的输出在 GPU 显存里，格式是 `dxva2_vld` /
+  `d3d11va`。要求输出 CPU 内存格式（`yuv420p`）就必须经 swscale 回读。
+  砍掉 swscale 会导致**硬解完全用不了，全程软解** —— 现象是画面明显卡顿，
+  而日志里一切"正常"，极难排查。
+
+- **不要 `--disable-asm`，并且用 clang 而不是 gcc 编译**。
+
+  砍掉 SIMD 后单线程 1080p 解码从 236 fps 掉到 134 fps（慢 43%）。
+  但 GCC 16 编译 ffmpeg 6.0 的 `h264dec.c` 会生成非法的 `shrl $-16`
+  （移位量为负）—— `operand type mismatch for 'shr'`，这是 GCC 的代码生成
+  bug，换 `-O1` / `-fno-strict-overflow` 都绕不过。改用 clang 即可正常编译。
+
+- `--enable-hwaccel=h264_dxva2 --enable-hwaccel=h264_d3d11va`
+  必须显式打开，`--disable-everything` 会把硬解一起关掉。
+
+### 硬件加速：固定用 dxva2
+
+实测（同一段 1080p 码流）：
+
+| 参数 | 结果 |
+|---|---|
+| 不加 `-hwaccel` | 纯软解，卡顿 |
+| `-hwaccel auto` | 能生效，但选择不稳定 |
+| **`-hwaccel dxva2`** | **`dxva2_vld` + `Using D3D9Ex device`，稳定 ✓** |
+| `-hwaccel d3d11va` | `pix_fmt` 仍是 `yuv420p`，**静默回退软解** ✗ |
+
+`d3d11va` 更现代，但在部分驱动上不可用时**不报任何错**，只是悄悄变慢。
+所以固定用 `dxva2`（Win7 起就有，兼容性最好）。硬解真的不可用时，
+`ReportHardwareStatus()` 会在启动后把「当前是软件解码」写进日志并给出原因。
+
+### 与 Python 版的差异
+
+### 为什么不能再小
+
+1. **.NET 运行时占大头**，约 60 MB，动不了。
+2. **不能用裁剪（trimming）**：WPF 不支持，`NETSDK1168` 直接报错。
+3. **不能去掉 `IncludeAllContentForSelfExtract`**。删掉后体积几乎不变，但启动
+   直接崩溃（WPF 找不到 `DirectWriteForwarder.dll`）。这是 WPF 单文件的必需项。
+
+> 历史记录：最初内嵌的是官方 111 MB 全量 ffmpeg，产物 106 MB。换成裁剪版后
+> 降到 65 MB，功能完全不变。
 
 ## 构建
+
+### 一次性准备：生成精简 ffmpeg
+
+`desktop/Assets/ffmpeg.exe` 是仓库自带的精简构建。**正常情况下不需要重新生成**
+（已提交进仓库）。只有想升级 ffmpeg 版本或改裁剪选项时才需要：
+
+```bash
+# 需要 MSYS2 UCRT64 环境
+pacman -S mingw-w64-ucrt-x86_64-gcc make nasm
+bash desktop/build-minimal-ffmpeg.sh
+```
+
+脚本会下载 ffmpeg 源码、裁剪编译、校验，最后输出 `desktop/Assets/ffmpeg.exe`
+（约 2.5 MB，只含 h264 解码器）。详见上面「ffmpeg 为什么要自己裁剪编译」。
+
+### 编译客户端
 
 在仓库根目录执行（`desktop\build.ps1` 会自动找 SDK，依次尝试
 `-DotnetRoot` 参数、`$env:DOTNET_ROOT`、PATH、`C:\Program Files\dotnet`）：
 
 ```powershell
-# 两个版本都构建
+# 标准构建（内嵌仓库自带的精简 ffmpeg）
 powershell -ExecutionPolicy Bypass -File desktop\build.ps1
 
-# 只构建精简版（编译快，适合本机自用）
-powershell -ExecutionPolicy Bypass -File desktop\build.ps1 -Lite
+# 不内嵌 ffmpeg（产物约 63 MB，目标机器需自备 ffmpeg）
+powershell -ExecutionPolicy Bypass -File desktop\build.ps1 -NoFfmpeg
 
-# 只构建自包含便携版
-powershell -ExecutionPolicy Bypass -File desktop\build.ps1 -Portable
+# 用指定的 ffmpeg（比如想换成完整版调试）
+powershell -ExecutionPolicy Bypass -File desktop\build.ps1 -FfmpegPath C:\tools\ffmpeg.exe
 
 # 保留 obj/bin 中间产物，便于排查编译问题
 powershell -ExecutionPolicy Bypass -File desktop\build.ps1 -KeepBuild
 ```
 
-> ⚠ 框架依赖模式必须显式设 `EnableCompressionInSingleFile=false`，
-> 否则报 `NETSDK1176: 仅在发布独立应用程序时才支持在单个文件捆绑包中进行压缩`。
-> 构建脚本已处理这一项。
+脚本会打印内嵌情况，并在产物上做反射校验（确认设备端二进制和 ffmpeg 真的进了包）。
 
-产物内嵌设备端 riscv64 二进制，无需额外文件。
+产物 `dist\OhScrcpyDesktop.exe`（约 65 MB）内嵌了：.NET 运行时、精简 ffmpeg、
+设备端 riscv64 二进制 —— 拷走一个文件就能投屏。
 
 ## 可选参数（一般用不到）
 
 ```
--v, --verbose          详细日志
-    --log <file>       日志写入文件
+-v, --verbose          详细日志（含每帧/每条 hdc 命令）
+    --log <file>       日志写到指定文件（默认已是 exe 同目录 ohscrcpy.log）
+    --log-dir <dir>    日志写到指定目录
+    --no-log           关闭文件日志
     --server-args <s>  追加设备端编码参数，如 "-b 20000000 -i 500"
     --decode-threads <n>
                        ffmpeg 解码线程数（默认 1）
@@ -411,10 +565,73 @@ powershell -ExecutionPolicy Bypass -File desktop\build.ps1 -KeepBuild
 -h, --help             帮助
 ```
 
+## 日志
+
+**默认开启，写在程序同目录的 `ohscrcpy.log`。** 不需要任何参数。
+
+这是刻意的默认：用户遇到「打不开 / 黑屏 / 闪退」时，往往没法复现、
+也不知道要加什么参数。日志默认就落盘，出问题直接把这个文件发出来即可。
+
+```
+（程序目录）/
+├── OhScrcpyDesktop.exe
+└── ohscrcpy.log        ← 自动生成
+```
+
+日志格式：
+
+```
+===== ohscrcpy v1.0.0 · 2026-12-04 11:33:31 · Microsoft Windows NT 10.0.26100.0 · C:\...\OhScrcpyDesktop.exe =====
+11:33:31.328 [I] [app] 启动，参数 0 个
+11:33:31.330 [I] [app] 日志文件: C:\...\ohscrcpy.log
+11:33:32.035 [I] [app] 主窗口已显示
+```
+
+设计要点：
+
+- **追加而不是覆盖**。保留历史，方便对比「上次正常、这次不行」。
+  每次启动写一行 `=====` 分隔头（版本 / 时间 / 系统 / exe 路径）。
+- **exe 目录不可写时自动回退**（装在 Program Files、只读介质）到
+  `%LOCALAPPDATA%\ohscrcpy\ohscrcpy.log`，并在日志里说明原因。
+- **日志系统自身失败不影响主程序**。写不进去就只留内存 + 控制台。
+- **`-v` 才记录 Debug 级**（每帧、每条 hdc 命令）。默认记 Info 及以上，
+  文件不会无限膨胀。
+
+### 会记录哪些「打开失败」
+
+这些以前都是静默失败或者只弹一个没有上下文的框，现在全部进日志（带堆栈）：
+
+| 场景 | 以前 | 现在 |
+|---|---|---|
+| 命令行参数写错 | 只弹框 | 日志 + 堆栈 + 提示日志位置 |
+| 主窗口创建失败（缺资源/XAML） | 弹框后退出 | 日志 + 堆栈 |
+| 后台线程崩了（接收/解码） | **画面定格，无任何提示** | 日志 + 弹框 |
+| 未观察的任务异常 | 静默 | 日志 |
+| 致命错误退出 | 无记录 | 日志 + 堆栈 |
+
+### 相关参数
+
+```
+    --log <file>       写到指定文件（覆盖默认位置）
+    --log-dir <dir>    写到指定目录（文件名仍为 ohscrcpy.log）
+    --no-log           关闭文件日志
+-v, --verbose          记录 Debug 级（每帧/每条命令）
+```
+
+> 实现细节：`Program` 启动时先**缓冲**日志（不建文件），等参数解析完再决定
+> 最终路径并一次性刷盘。否则用户加 `--no-log` / `--log-dir` 时，
+> 默认位置会先留下一个多余的半截文件 —— 这个问题实测复现过。
+
+> 另一个坑：单文件发布时 `AppContext.BaseDirectory` 指向**解压临时目录**
+> （`%TEMP%\.net\...`），不是 exe 所在目录。所有「exe 同目录」的定位
+> （日志、ffmpeg、设备端二进制）都必须用 `AppPaths.ExeDir`
+> （基于 `Environment.ProcessPath`），否则文件会写进一个用户找不到的地方。
+
 ## 依赖
 
-- **ffmpeg**：放在 exe 同目录、或加入 PATH、或设 `OHSCRCPY_FFMPEG` 环境变量。
+- **ffmpeg**：**已内嵌**，无需安装。想替换版本时放 exe 同目录或设 `OHSCRCPY_FFMPEG`。
 - **hdc**：默认走 PATH，可用 `--hdc <path>` 指定。
+- **.NET 运行时**：已内嵌（自包含发布），无需安装。
 
 ## 与 Python 版的差异
 
@@ -424,7 +641,7 @@ powershell -ExecutionPolicy Bypass -File desktop\build.ps1 -KeepBuild
 | 选设备 | `-t` 命令行参数 | 点「+」下拉选择 |
 | 运行时 | Python + numpy + pygame | 无（自包含 exe） |
 | 解码 | ffmpeg 子进程 | ffmpeg 子进程（相同策略） |
-| 协议 | 29 字节头（文档值） | **25 字节头（真机验证值）** |
+| 协议 | 29 字节头 | 29 字节头（相同） |
 | 输入 | 鼠标事件 | **触摸事件**（更可靠） |
 | 虚拟屏 UI 补齐 | ✅ | ✅ |
 | 多设备端口隔离 | ✅ | ✅ |

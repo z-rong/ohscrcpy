@@ -130,8 +130,8 @@ powershell -ExecutionPolicy Bypass -File client\build_exe.ps1
 | 界面 | pygame 单窗口 | WPF 无边框多标签（Terminal 风格） |
 | 多设备 | 一个实例一台设备 | 单窗口多标签，点「+」切换 |
 | 解码 | ffmpeg 子进程 | ffmpeg 子进程（同样方案） |
-| 分发体积 | 约 60 MB（内嵌 Python） | 64 MB 自包含 / 330 KB 框架依赖 |
-| 运行前提 | 无（已内嵌） | 自包含版无；精简版需 .NET 11 桌面运行时 |
+| 分发体积 | 约 70 MB | 约 66 MB |
+| 运行前提 | 无（已内嵌 ffmpeg） | 无（已内嵌 ffmpeg + .NET 运行时） |
 
 ### 编译
 
@@ -139,24 +139,20 @@ powershell -ExecutionPolicy Bypass -File client\build_exe.ps1
 PATH 中的 dotnet、`C:\Program Files\dotnet`：
 
 ```powershell
-# 两个版本都构建
+# 标准构建（内嵌精简 ffmpeg + .NET 运行时，产物约 66 MB）
 powershell -ExecutionPolicy Bypass -File desktop\build.ps1
-
-# 只构建精简版（编译快，本机已装 .NET 11 运行时）
-powershell -ExecutionPolicy Bypass -File desktop\build.ps1 -Lite
-
-# 只构建自包含便携版
-powershell -ExecutionPolicy Bypass -File desktop\build.ps1 -Portable
 ```
 
-产物：
+产物是**单文件** `dist\OhScrcpyDesktop.exe`，内嵌了：
 
-| 路径 | 体积 | 说明 |
-|---|---|---|
-| `dist\OhScrcpyDesktop.exe` | 约 64 MB | 自包含，拷走即用 |
-| `dist\lite\OhScrcpyDesktop.exe` | 约 330 KB | 需 .NET 11 桌面运行时 |
+- .NET 11 运行时（WPF 需要）
+- 精简 ffmpeg（3.6 MB，只含 h264 解码器 + 硬解 —— 从官方 111 MB 全量构建裁剪而来）
+- 设备端 riscv64 二进制
 
-两者都是单文件，设备端 `ohscrcpy` 二进制已内嵌，运行时自动推送到设备。
+**目标机器什么都不用装**，拷走这一个文件就能投屏。
+
+> 精简 ffmpeg 已提交进仓库（`desktop/Assets/ffmpeg.exe`），日常编译不需要重新生成。
+> 想升级 ffmpeg 时执行 `bash desktop/build-minimal-ffmpeg.sh`（需 MSYS2 UCRT64）。
 
 ### 使用
 
@@ -182,7 +178,9 @@ powershell -ExecutionPolicy Bypass -File desktop\build.ps1 -Portable
 | `Ctrl+S` | 截图 |
 | `Esc` | 关闭窗口 |
 
-可选参数（一般用不到）：`-v/--verbose`、`--log <文件>`、`--server-args <s>`、
+日志默认开启，写在程序同目录的 `ohscrcpy.log`，遇到问题直接发这个文件。
+
+可选参数（一般用不到）：`-v/--verbose`、`--log <文件>`、`--log-dir <目录>`、`--no-log`、`--server-args <s>`、
 `--decode-threads <n>`、`--hdc <路径>`、`--server-bin <路径>`、`--keep-esc`、
 `-h/--help`。
 
@@ -362,5 +360,6 @@ ffplay capture.h264
 | `desktop/Core/` | 核心逻辑：会话、hdc、视频接收、ffmpeg 解码、帧渲染 |
 | `desktop/Core/WindowChromeHelper.cs` | 无边框窗口：缩放热区、标题栏拖动、DWM 阴影 |
 | `desktop/make_icon.py` | 生成应用图标（多尺寸 ico + 各档 png） |
-| `desktop/build.ps1` | .NET 桌面版发布脚本（自包含 / 框架依赖两种） |
+| `desktop/build.ps1` | .NET 桌面版发布脚本（内嵌精简 ffmpeg 与运行时） |
+| `desktop/build-minimal-ffmpeg.sh` | 裁剪编译「只含 h264 解码器」的精简 ffmpeg（111 MB → 2.5 MB） |
 

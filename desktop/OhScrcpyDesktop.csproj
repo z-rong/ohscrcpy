@@ -34,12 +34,38 @@
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
+
+    <!-- 内嵌 ffmpeg 的位置。构建时用 -p:FfmpegPath=<路径> 指定；
+         留空则不内嵌（产物小，但目标机器需自备 ffmpeg）。
+         build.ps1 会自动在本机常见位置查找并传入。 -->
+    <FfmpegPath Condition="'$(FfmpegPath)' == ''"></FfmpegPath>
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- 设备端 riscv64 二进制：运行时推送到设备 /data/local/tmp/ -->
-    <EmbeddedResource Include="Assets\ohscrcpy" LogicalName="OhScrcpyDesktop.Assets.ohscrcpy" />
+    <!-- 设备端 riscv64 二进制：运行时推送到设备 /data/local/tmp/。
+         直接引用 client/ 下那份，避免仓库里出现两份副本（容易版本不一致）。 -->
+    <EmbeddedResource Include="..\client\ohscrcpy"
+                      LogicalName="OhScrcpyDesktop.Assets.ohscrcpy"
+                      Link="Assets\ohscrcpy" />
   </ItemGroup>
+
+  <ItemGroup Condition="'$(FfmpegPath)' != ''">
+    <!-- 内嵌 ffmpeg：目标机器零配置直接可用。
+         用 EmbeddedResource 而不用 Content —— 后者在单文件发布时会作为
+         独立文件散落在 exe 旁边，达不到「拷走一个文件就能用」的效果。 -->
+    <EmbeddedResource Include="$(FfmpegPath)"
+                      LogicalName="OhScrcpyDesktop.Assets.ffmpeg.exe"
+                      Link="Assets\ffmpeg.exe" />
+  </ItemGroup>
+
+  <Target Name="ReportFfmpeg" BeforeTargets="Build">
+    <Message Importance="high"
+             Text="内嵌 ffmpeg: $(FfmpegPath)"
+             Condition="'$(FfmpegPath)' != ''" />
+    <Message Importance="high"
+             Text="未内嵌 ffmpeg（目标机器需自备）"
+             Condition="'$(FfmpegPath)' == ''" />
+  </Target>
 
   <ItemGroup>
     <!-- 图标资源：XAML 里用 Source="Assets/xxx.png" 引用，必须标成 Resource -->

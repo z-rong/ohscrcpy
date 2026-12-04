@@ -33,7 +33,6 @@ public partial class MainWindow : Window
     private DispatcherTimer? _renderTimer;
     private bool _devicesRefreshing;
     /// <summary>正在按 16:9 精修窗口，抑制 SizeChanged 里的重复处理。</summary>
-    private bool _suppressFit;
 
     public MainWindow(AppOptions options)
     {
@@ -396,18 +395,10 @@ public partial class MainWindow : Window
         // 下次布局会把它改回去（实测紧接着就弹回 1187x707）。
         // 所以两处一起设：WPF 属性（逻辑像素）+ SetWindowPos（物理像素），
         // 两者数值等价，避免互相抵消。
-        _suppressFit = true;
-        try
-        {
-            Width = newW / scale;
-            Height = newH / scale;
-            SetWindowPos(hwnd, IntPtr.Zero, x, y, newW, newH,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        finally
-        {
-            _suppressFit = false;
-        }
+        Width = newW / scale;
+        Height = newH / scale;
+        SetWindowPos(hwnd, IntPtr.Zero, x, y, newW, newH,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
 
         // 立刻验证是否生效（SetWindowPos 是同步的）
         GetWindowRect(hwnd, out var after);
