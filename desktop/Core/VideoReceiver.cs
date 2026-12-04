@@ -91,6 +91,18 @@ internal sealed class VideoReceiver : IDisposable
         _thread.Start();
     }
 
+    /// <summary>
+    /// 由于对端不可达而失败（设备重启 / 关机 / 端口转发被撤），此时重连毫无意义。
+    ///
+    /// 只认这几类「对方不存在」的 errno。<see cref="SocketError.ConnectionReset"/> 与
+    /// EOF 不算——它们也可能是设备侧重建编码器、服务端重启，重连还有救。
+    /// </summary>
+    private static bool IsUnreachable(Exception ex)
+        => ex is SocketException { SocketErrorCode: SocketError.ConnectionRefused }
+        || ex is SocketException { SocketErrorCode: SocketError.HostUnreachable }
+        || ex is SocketException { SocketErrorCode: SocketError.NetworkUnreachable }
+        || ex is SocketException { SocketErrorCode: SocketError.TimedOut };
+
     private void Run()
     {
         while (_running)
@@ -103,6 +115,17 @@ internal sealed class VideoReceiver : IDisposable
             {
                 if (_running)
                 {
+                    // 对端不可达（连接被拒 / 主机不可达 / 超时）意味着设备侧的
+                    // 服务端已经不在了：重启、关机，或端口转发被撤。
+                    // 这时 3 秒一次的无限重连毫无意义 —— 判定离线和关标签由
+                    // CastSession 的 DeviceWatcher 负责（6 秒），这里直接结束
+                    // 接收线程，避免在设备消失后继续空转、刷日志、占端口。
+                    if (IsUnreachable(ex))
+                    {
+                        Log.Warn($"[video] 设备不可达（{ex.Message}），停止接收；不再自动重连");
+                        break;
+                    }
+
                     Log.Warn($"[video] {ex.Message}，3 秒后重试...");
                     SleepInterruptible(3000);
                 }

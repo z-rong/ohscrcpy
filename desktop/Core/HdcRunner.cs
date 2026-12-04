@@ -25,7 +25,8 @@ internal static class HdcRunner
     /// <summary>hdc 可执行文件路径（优先内置，其次 PATH）。</summary>
     public static string Executable { get; set; } = "hdc";
 
-    public static HdcResult Run(IEnumerable<string> args, TimeSpan? timeout = null, bool throwOnFail = false)
+    public static HdcResult Run(IEnumerable<string> args, TimeSpan? timeout = null, bool throwOnFail = false,
+                                bool quiet = false)
     {
         var psi = new ProcessStartInfo
         {
@@ -42,7 +43,8 @@ internal static class HdcRunner
         var sb = new StringBuilder(Executable);
         foreach (var a in args) sb.Append(' ').Append(a);
         var cmdLine = sb.ToString();
-        Log.Debug($"$ {cmdLine}");
+        // quiet：周期性探测（设备在线监视）每 2 秒一次，正常留痕会把日志刷满
+        if (!quiet) Log.Debug($"$ {cmdLine}");
 
         using var proc = new Process { StartInfo = psi };
         try
@@ -75,7 +77,7 @@ internal static class HdcRunner
         string err = stderrTask.GetAwaiter().GetResult();
         var result = new HdcResult(proc.ExitCode, output, err);
 
-        if (Log.Verbose)
+        if (Log.Verbose && !quiet)
         {
             if (!string.IsNullOrWhiteSpace(output)) Log.Debug(output.TrimEnd());
             if (!string.IsNullOrWhiteSpace(err)) Log.Debug(err.TrimEnd());

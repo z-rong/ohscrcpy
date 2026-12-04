@@ -33,6 +33,7 @@ public sealed class CastSession : INotifyPropertyChanged, IDisposable
     private DeviceSession? _device;
     private VideoReceiver? _receiver;
     private CtrlClient? _ctrl;
+    private DeviceWatcher? _watcher;
     private CancellationTokenSource? _cts;
     private int _rotationWorkerRunning;
 
@@ -60,6 +61,15 @@ public sealed class CastSession : INotifyPropertyChanged, IDisposable
 
     /// <summary>位图对象重建（视图需要重新绑定 Image.Source）。</summary>
     public event Action<WriteableBitmap>? BitmapChanged;
+
+    /// <summary>
+    /// 设备消失（重启 / 拔线 / 断电）——上层应据此关掉这个标签。
+    ///
+    /// 触发后本会话仍在 <see cref="SessionState.Error"/>，但不再自动重连：
+    /// 设备可能换了地址（TCP 场景），也可能已经关机，继续重试只会刷日志。
+    /// 用户重新接上设备后从「+」里再开一个标签即可。
+    /// </summary>
+    public event Action<CastSession>? DeviceLost;
 
     /// <summary>任一状态属性变化。</summary>
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -144,6 +154,16 @@ public sealed class CastSession : INotifyPropertyChanged, IDisposable
 
             if (token.IsCancellationRequested) { device.Dispose(); return; }
             _device = device;
+
+            // 1.5) 设备在线监视：设备重启/拔线后链路会「安静地断掉」，
+            //      视频侧只会无限重连、画面定格，界面上看不出设备已经没了。
+            //      这里起一个独立探测器，连续失联判定离线后通知上层关标签。
+            var watcher = new DeviceWatcher(Serial);
+            watcher.Offline += () => OnDeviceLost();
+            _watcher = watcher;
+            watcher.Start();
+            Log.Info($"[session:{Serial}] 设备在线监视已启动" +
+                     $"（{DeviceWatcher.DefaultOfflineAfterMs} ms 无响应即判定离线）");
 
             // 2) 控制通道：失败不致命，退化为只读投屏
             SetStatus("正在连接控制通道…");
@@ -386,6 +406,54 @@ public sealed class CastSession : INotifyPropertyChanged, IDisposable
     public long MillisecondsSinceLastRender
         => _lastRenderedAt == 0 ? long.MaxValue : Environment.TickCount64 - _lastRenderedAt;
 
+    /// <summary>
+    /// 设备判定为离线：停掉所有后台工作、标记为「设备已断开」，并通知窗口关标签。
+    ///
+    /// 关键点是 **cancel _cts**：它同时中断方向轮询和视频接收的重连循环，
+    /// 否则 VideoReceiver 会继续尝试连一个已经不在的端口，日志无限刷。
+    ///
+    /// <para><b>线程划分（重要）：</b></para>
+    /// 本方法由 <see cref="DeviceWatcher"/> 的后台线程调用。收尾动作
+    /// （<see cref="VideoReceiver.Stop"/> 内部会 Join 2 秒、<see cref="CtrlClient.Dispose"/>
+    /// 会走 socket 关闭）必须留在后台线程做；只有状态属性变更需要回 UI 线程，
+    /// 因为它们会触发 PropertyChanged，而订阅方（MainWindow）会去改窗口标题。
+    /// 如果整段都搬到 UI 线程，设备刚断时界面会卡住最长 2 秒。
+    /// </summary>
+    private void OnDeviceLost()
+    {
+        if (_state == SessionState.Closed) return;
+
+        Log.Warn($"[session:{Serial}] 设备已断开，停止投屏并请求关闭标签");
+
+        // ── 收尾：留在当前（后台）线程 ────────────────────────────────────
+        try { _cts?.Cancel(); } catch (ObjectDisposedException) { }
+        try { _receiver?.Stop(); } catch (Exception ex) { Log.Debug("[session] 停止接收器: " + ex.Message); }
+        try { _ctrl?.Dispose(); } catch { }
+        _ctrl = null;
+
+        // ── 状态与通知：切回 UI 线程 ──────────────────────────────────────
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher is not null && !dispatcher.CheckAccess())
+        {
+            dispatcher.BeginInvoke(new Action(() => FinishDeviceLost()));
+            return;
+        }
+        FinishDeviceLost();
+    }
+
+    /// <summary>离线收尾的 UI 部分：更新状态并通知窗口。必须在 UI 线程执行。</summary>
+    private void FinishDeviceLost()
+    {
+        if (_state == SessionState.Closed) return;
+
+        SetState("设备已断开", SessionState.Error);
+        ErrorDetail = $"设备 {Serial} 已离线（重启、拔线或关机）。\n重新连接后请从「+」重新打开投屏。";
+
+        // 交给窗口处理：它会关掉这个标签
+        try { DeviceLost?.Invoke(this); }
+        catch (Exception ex) { Log.Error("[session] 设备离线回调异常", ex); }
+    }
+
     // ── 状态设置 ─────────────────────────────────────────────────────────────
     private void SetStatus(string status)
     {
@@ -430,6 +498,14 @@ public sealed class CastSession : INotifyPropertyChanged, IDisposable
         try { _cts?.Cancel(); } catch (ObjectDisposedException) { }
         _cts?.Dispose();
         _cts = null;
+
+        // 先停监视器：它会周期性跑 hdc，会话都关了就没必要再探测
+        var watcher = _watcher;
+        _watcher = null;
+        if (watcher is not null)
+        {
+            try { watcher.Dispose(); } catch (Exception ex) { Log.Debug("[session] 释放设备监视: " + ex.Message); }
+        }
 
         var receiver = _receiver;
         _receiver = null;

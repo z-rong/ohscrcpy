@@ -664,6 +664,9 @@ public partial class MainWindow : Window
                 SetStatusLeft($"{session.Serial} 连接失败");
         };
 
+        // 设备重启/拔线/关机 → 自动关掉这个标签（否则画面定格、后台无限重连）
+        session.DeviceLost += s => OnSessionDeviceLost(s);
+
         Activate(session);
         UpdateEmptyState();
 
@@ -698,6 +701,41 @@ public partial class MainWindow : Window
         Log.Info($"[ui] 重试连接: {session.Serial}");
         SetStatusLeft($"正在重连 {session.Serial}…");
         await session.ConnectAsync();
+    }
+
+    /// <summary>
+    /// 某个会话报告设备已离线：自动关掉它的标签。
+    ///
+    /// 为什么要自动关而不是留着显示「设备已断开」：
+    ///   · 设备重启后抽象的 socket 名字会换，旧标签永远连不回来，留着只会误导；
+    ///   · 用户重新接上设备后从「+」再开一个标签是明确、可预期的动作。
+    ///
+    /// 事件可能来自后台线程（DeviceWatcher 的循环），必须切回 UI 线程；
+    /// 并且用 BeginInvoke 延后一拍 —— 直接在事件回调里拆标签，
+    /// 有可能和该会话自己正在收尾的调用栈（Dispose → 清理线程）交叉。
+    /// </summary>
+    private void OnSessionDeviceLost(CastSession session)
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null) return;
+
+        if (!dispatcher.CheckAccess())
+        {
+            dispatcher.BeginInvoke(new Action(() => OnSessionDeviceLost(session)));
+            return;
+        }
+
+        if (!_sessions.Contains(session)) return;   // 已经被用户手工关掉了
+
+        Log.Info($"[ui] {session.Serial} 已离线，自动关闭标签");
+        SetStatusLeft($"{session.Serial} 已断开，标签已自动关闭");
+
+        CloseSession(session);
+
+        // 没有标签剩下了：把「设备已断开」这个结果留在标题上几秒，
+        // 让用户知道标签是被系统关掉的，而不是自己手滑点没的。
+        if (_sessions.Count == 0)
+            SetStatusLeft($"设备 {session.Serial} 已断开 · 点击 + 重新连接");
     }
 
     private void OnCloseTabClick(object sender, RoutedEventArgs e)
