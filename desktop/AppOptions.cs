@@ -40,14 +40,14 @@ public sealed class AppOptions
 
         直接在界面上操作：点击左上角「+」选择设备即可开始投屏，无需任何参数。
 
-        日志默认开启，写在程序同目录的 ohscrcpy.log。
-        遇到问题直接把这个文件发出来即可。
+        日志默认只留在内存里，不写文件。
+        投屏失败时会自动把执行日志显示在画面窗口里，排查时点「导出日志」即可保存。
 
         可选参数（一般用不到）：
           -v, --verbose          输出更详细的日志（含每帧/每条命令）
-              --log <file>       把日志写到指定文件（覆盖默认位置）
-              --log-dir <dir>    把日志写到指定目录（文件名仍为 ohscrcpy.log）
-              --no-log           关闭文件日志
+              --log <file>       启动时就开始写日志文件（默认不写）
+              --log-dir <dir>    同上，写到指定目录（文件名仍为 ohscrcpy.log）
+              --no-log           兼容旧用法：关闭文件日志（现在本就是默认）
               --server-args <s>  追加设备端编码参数，例如 "-b 20000000 -i 500"
               --decode-threads <n>
                                  ffmpeg 解码线程数（默认 1）
@@ -60,7 +60,7 @@ public sealed class AppOptions
         快捷键：
           Ctrl+T  新建标签（选设备）      Ctrl+W  关闭当前标签
           Ctrl+Tab 切换标签               Ctrl+1..9 跳到第 N 个标签
-          Ctrl+S  截图                    Esc     关闭窗口
+          Ctrl+S  截图  Ctrl+L 导出日志   Esc     关闭窗口
         """;
 
     /// <summary>解析命令行；返回 null 表示只需打印帮助。</summary>

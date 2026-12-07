@@ -239,6 +239,65 @@ internal static class Log
         }
     }
 
+    /// <summary>
+    /// 把内存里的日志导出到指定文件（用户主动触发，例如问题排查时点「导出日志」）。
+    ///
+    /// 为什么是「主动导出」而不是「一直写文件」：日志文件会带来一堆副作用 ——
+    /// exe 目录不可写时要回退、要处理追加/滚动、用户还得知道文件在哪。
+    /// 改成只在需要时落盘，路径由用户在保存对话框里自己选，最直观。
+    ///
+    /// 包含两段内容：本次运行的完整日志 + 导出瞬间的环境信息（版本/系统/exe 路径），
+    /// 后者在跨机器复现问题时往往比日志本身还关键。
+    /// </summary>
+    /// <param name="path">目标文件路径。</param>
+    /// <param name="serialFilter">
+    /// 只导出与这台设备相关的条目（含不带 session 前缀的通用条目）。
+    /// 为空则导出全部。多标签并用时，这样导出的文件才对应界面上看到的那个失败。
+    /// </param>
+    /// <returns>写成功返回 null，失败返回给用户看的错误说明。</returns>
+    public static string? ExportTo(string path, string? serialFilter = null)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                Directory.CreateDirectory(dir);
+
+            using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read);
+            using var w = new StreamWriter(fs, new UTF8Encoding(false));
+
+            w.WriteLine($"===== ohscrcpy {AppInfo.Version} · 日志导出 {DateTime.Now:yyyy-MM-dd HH:mm:ss} =====");
+            w.WriteLine($"系统   : {Environment.OSVersion}");
+            w.WriteLine($"进程   : {Environment.ProcessPath}");
+            w.WriteLine($"版本   : .NET {Environment.Version}");
+            w.WriteLine($"hdc    : {HdcRunner.Executable}");
+            w.WriteLine($"详细日志(-v): {(Verbose ? "是" : "否")}");
+            w.WriteLine($"设备   : {serialFilter ?? "（全部）"}");
+            w.WriteLine($"条目数 : {_queue.Count}（内存上限 {Capacity}）");
+            w.WriteLine("=========================================================");
+            w.WriteLine();
+
+            string tag = string.IsNullOrEmpty(serialFilter) ? "" : $"[session:{serialFilter}]";
+            foreach (var e in _queue.ToArray())
+            {
+                if (tag.Length > 0)
+                {
+                    bool mine = e.Message.Contains(tag, StringComparison.Ordinal);
+                    bool generic = !e.Message.Contains("[session:", StringComparison.Ordinal);
+                    if (!mine && !generic) continue;
+                }
+                w.WriteLine(e.ToString());
+            }
+
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
+                                      or NotSupportedException or DirectoryNotFoundException)
+        {
+            return $"{ex.GetType().Name}: {ex.Message}";
+        }
+    }
+
     private static void Write(LogLevel level, string message)
     {
         var entry = new LogEntry(DateTime.Now, level, message);

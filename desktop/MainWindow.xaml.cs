@@ -843,6 +843,10 @@ public partial class MainWindow : Window
                     _ = SaveScreenshotAsync();
                     e.Handled = true;
                     return;
+                case Key.L:
+                    ExportLog();
+                    e.Handled = true;
+                    return;
             }
         }
 
@@ -880,6 +884,49 @@ public partial class MainWindow : Window
         int i = _active is null ? 0 : _sessions.IndexOf(_active);
         int next = ((i + delta) % _sessions.Count + _sessions.Count) % _sessions.Count;
         Activate(_sessions[next]);
+    }
+
+    // ── 导出日志 ─────────────────────────────────────────────────────────────
+    /// <summary>
+    /// 导出内存日志到用户选定的文件。标题栏按钮和 Ctrl+L 都走这里。
+    ///
+    /// 日志平时只在内存里（不主动写盘），所以「导出」是唯一的落盘途径 ——
+    /// 路径交给保存对话框，用户自己决定放哪，不用猜默认位置。
+    /// </summary>
+    private void OnExportLogClick(object sender, RoutedEventArgs e) => ExportLog();
+
+    private void ExportLog()
+    {
+        // 导出当前标签对应的设备日志；没有标签时导出全部
+        string? serial = _active?.Serial;
+
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "导出 ohscrcpy 日志",
+            FileName = serial is null
+                ? $"ohscrcpy-log-{DateTime.Now:yyyyMMdd-HHmmss}.txt"
+                : $"ohscrcpy-{serial}-{DateTime.Now:yyyyMMdd-HHmmss}.txt",
+            Filter = "文本文件 (*.txt)|*.txt|所有文件 (*.*)|*.*",
+            DefaultExt = ".txt",
+            AddExtension = true
+        };
+
+        if (dialog.ShowDialog() != true) return;
+
+        string? error = Log.ExportTo(dialog.FileName, serial);
+        if (error is null)
+        {
+            Log.Info($"[ui] 日志已导出: {dialog.FileName}");
+            SetStatusLeft("日志已导出: " + dialog.FileName);
+            MessageBox.Show(this, "日志已保存到：\n" + dialog.FileName, "导出成功",
+                            MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        else
+        {
+            Log.Error("[ui] 导出日志失败: " + error);
+            MessageBox.Show(this, "导出失败：" + error, "导出失败",
+                            MessageBoxButton.OK, MessageBoxImage.Error);
+        }
     }
 
     // ── 截图 ─────────────────────────────────────────────────────────────────

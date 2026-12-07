@@ -211,7 +211,13 @@ public sealed class CastSession : INotifyPropertyChanged, IDisposable
         }
         catch (Exception ex)
         {
-            Log.Error($"[session:{Serial}] 连接失败: {ex.Message}");
+            // 只记 ex.Message 在排查时经常不够：像「Access to the path ... is denied」
+            // 这类消息看不出是 CreateDirectory、FileStream 还是 File.Move 失败。
+            // 完整类型 + 堆栈才能定位到具体那一行。
+            Log.Error($"[session:{Serial}] 连接失败: {ex.GetType().Name}: {ex.Message}");
+            Log.Debug($"[session:{Serial}] 失败堆栈:{Environment.NewLine}{ex.StackTrace}");
+            if (ex.InnerException is not null)
+                Log.Debug($"[session:{Serial}] 内部异常: {ex.InnerException.GetType().Name}: {ex.InnerException.Message}");
             ErrorDetail = ex.Message;
             SetState("连接失败", SessionState.Error);
         }

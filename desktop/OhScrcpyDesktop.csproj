@@ -42,28 +42,39 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- 设备端 riscv64 二进制：运行时推送到设备 /data/local/tmp/。
-         直接引用 client/ 下那份，避免仓库里出现两份副本（容易版本不一致）。 -->
-    <EmbeddedResource Include="..\client\ohscrcpy"
-                      LogicalName="OhScrcpyDesktop.Assets.ohscrcpy"
-                      Link="Assets\ohscrcpy" />
+    <!-- 设备端 riscv64 二进制 + ffmpeg 都是**随发布目录分发的普通文件**，
+         不再内嵌进程序集。
+
+         原因：内嵌就得在运行时解到 %TEMP%，而那条路在某些机器上会因目录
+         权限直接失败（Directory.CreateDirectory 抛 UnauthorizedAccessException），
+         表现为「连不上」且极难排查。改成 Content 后，发布产物里直接带着这两个
+         文件（构建脚本用 -p:PublishDepsFilePath 之外的 Copy 任务确保落地），
+         运行期只做存在性检查，启动路径里没有任何写文件操作。
+
+         用 Content 而不是 EmbeddedResource：Content 会作为独立文件进发布目录。 -->
+    <Content Include="..\client\ohscrcpy"
+             Link="ohscrcpy"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest"
+             Condition="Exists('..\client\ohscrcpy')" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(FfmpegPath)' != ''">
-    <!-- 内嵌 ffmpeg：目标机器零配置直接可用。
-         用 EmbeddedResource 而不用 Content —— 后者在单文件发布时会作为
-         独立文件散落在 exe 旁边，达不到「拷走一个文件就能用」的效果。 -->
-    <EmbeddedResource Include="$(FfmpegPath)"
-                      LogicalName="OhScrcpyDesktop.Assets.ffmpeg.exe"
-                      Link="Assets\ffmpeg.exe" />
+    <Content Include="$(FfmpegPath)"
+             Link="ffmpeg.exe"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
-  <Target Name="ReportFfmpeg" BeforeTargets="Build">
+  <Target Name="ReportAssets" BeforeTargets="Build">
     <Message Importance="high"
-             Text="内嵌 ffmpeg: $(FfmpegPath)"
+             Text="设备端二进制: ..\client\ohscrcpy（随发布目录分发）"
+             Condition="Exists('..\client\ohscrcpy')" />
+    <Message Importance="high"
+             Text="ffmpeg: $(FfmpegPath)（随发布目录分发）"
              Condition="'$(FfmpegPath)' != ''" />
     <Message Importance="high"
-             Text="未内嵌 ffmpeg（目标机器需自备）"
+             Text="未指定 ffmpeg（目标机器需自备 ffmpeg.exe）"
              Condition="'$(FfmpegPath)' == ''" />
   </Target>
 

@@ -4,147 +4,111 @@ using System.Reflection;
 namespace OhScrcpyDesktop;
 
 /// <summary>
-/// 内嵌资源访问：设备端 riscv64 二进制 + ffmpeg 都打包进 exe，运行时解到临时目录。
-/// 这样单文件 exe 拷走即用，目标机器无需预装任何东西。
+/// 外部资源定位：设备端 riscv64 二进制 + ffmpeg。
+///
+/// <para><b>这些文件只从 exe 同目录读取，不再往 %TEMP% 解包。</b></para>
+///
+/// 原实现是把它们内嵌进程序集、运行时解到临时目录。这在某些机器上不可行：
+/// 解包用的 <see cref="Directory.CreateDirectory(string)"/> 会稳定抛
+/// UnauthorizedAccessException（连 %LOCALAPPDATA% 也不行），而同一个用户身份
+/// 的其它进程、同一路径建目录却是成功的 —— 失败不来自 ACL，排查成本极高，
+/// 而且一旦发生就是「连不上」这种致命症状。
+///
+/// 现在改成分发时就把两个文件放在 exe 旁边（构建脚本自动复制），运行期只做
+/// 存在性检查。好处：
+///   · 启动路径里没有任何写文件操作，不会再被目录权限挡住；
+///   · 换设备端二进制 / 换 ffmpeg 不用重新编译，直接替换文件即可；
+///   · 用户能一眼看到程序依赖了什么。
+///
+/// 代价是分发不能只拷一个 exe（约 3.9 MB 的两个附加文件），这是明确取舍。
 /// </summary>
 internal static class EmbeddedAssets
 {
     private const string DeviceBinaryResource = "OhScrcpyDesktop.Assets.ohscrcpy";
-
-    /// <summary>
-    /// 内嵌 ffmpeg 的资源名。故意用普通（非压缩）资源：ffmpeg 本身已是
-    /// 高度优化的二进制，单文件打包时的 Deflate 只能压到约 38%，而解压
-    /// 41 MB 到磁盘每次启动都要多花一两秒 —— 得不偿失。
-    /// </summary>
     private const string FfmpegResource = "OhScrcpyDesktop.Assets.ffmpeg.exe";
 
-    private static string? _cachedPath;
-    private static string? _cachedFfmpeg;
+    /// <summary>设备端二进制在 exe 同目录下的文件名（无扩展名，推送到设备后同名）。</summary>
+    private const string DeviceBinaryName = "ohscrcpy";
 
-    /// <summary>是否内嵌了 ffmpeg（构建时带了才会有）。</summary>
-    public static bool HasEmbeddedFfmpeg
+    /// <summary>
+    /// 程序集里是否还内嵌着设备端二进制。
+    ///
+    /// 保留这个探测是为了在「老版本构建、文件没复制出来」时给出可操作的提示，
+    /// 而不是让人对着一个空目录猜。
+    /// </summary>
+    public static bool HasEmbeddedDeviceBinary
     {
         get
         {
-            try
-            {
-                return Assembly.GetExecutingAssembly().GetManifestResourceInfo(FfmpegResource) is not null;
-            }
+            try { return Assembly.GetExecutingAssembly().GetManifestResourceInfo(DeviceBinaryResource) is not null; }
             catch (Exception) { return false; }
         }
     }
 
-    /// <summary>把内置的设备端二进制解到临时目录，返回其路径（同一进程内只解一次）。</summary>
-    public static string ExtractDeviceBinary()
+    /// <summary>程序集里是否内嵌着 ffmpeg（同上，仅用于诊断提示）。</summary>
+    public static bool HasEmbeddedFfmpeg
     {
-        if (_cachedPath is not null && File.Exists(_cachedPath)) return _cachedPath;
-
-        var asm = Assembly.GetExecutingAssembly();
-        using var stream = asm.GetManifestResourceStream(DeviceBinaryResource)
-            ?? throw new OhScrcpyException(
-                "程序内缺少设备端二进制（内置资源 OhScrcpyDesktop.Assets.ohscrcpy 不存在）。\n" +
-                "  请把编译好的 riscv64 版 ohscrcpy 放到 exe 同目录，或用完整包重新构建。");
-
-        string dir = Path.Combine(Path.GetTempPath(), "ohscrcpy-desktop", Environment.ProcessId.ToString());
-        Directory.CreateDirectory(dir);
-        string path = Path.Combine(dir, "ohscrcpy");
-
-        using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
-            stream.CopyTo(fs);
-
-        // 确保可执行（对 hdc file send 无实质影响，但便于本地校验）
-        try
+        get
         {
-            if (!OperatingSystem.IsWindows())
-                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            try { return Assembly.GetExecutingAssembly().GetManifestResourceInfo(FfmpegResource) is not null; }
+            catch (Exception) { return false; }
         }
-        catch (Exception) { /* 尽力而为 */ }
-
-        _cachedPath = path;
-        Log.Debug($"[assets] 已解出设备端二进制 → {path}（{new FileInfo(path).Length} 字节）");
-        return path;
     }
 
     /// <summary>
-    /// 把内置的 ffmpeg 解到临时目录，返回路径；没内嵌时返回 null。
+    /// 找到设备端的 ohscrcpy 二进制，返回本地路径。
     ///
-    /// 解压目标带版本号目录，避重复解压：exe 内嵌的 ffmpeg 大小与时间不变时
-    /// 直接复用上次解出的文件，冷启动也能省一两秒。
+    /// 只找 exe 同目录，找不到就报一个能照着做的错 —— 绝不再回退到解包。
     /// </summary>
-    public static string? ExtractFfmpeg()
+    public static string LocateDeviceBinary()
     {
-        if (_cachedFfmpeg is not null && File.Exists(_cachedFfmpeg)) return _cachedFfmpeg;
+        string exeDir = AppPaths.ExeDir;
 
-        var asm = Assembly.GetExecutingAssembly();
-        using var stream = asm.GetManifestResourceStream(FfmpegResource);
-        if (stream is null) return null;
-
-        long size = stream.Length;
-        string dir = Path.Combine(Path.GetTempPath(), "ohscrcpy-desktop", "ffmpeg-" + size);
-        string path = Path.Combine(dir, "ffmpeg.exe");
-
-        // 已经解过且大小对得上，直接复用
-        if (File.Exists(path) && new FileInfo(path).Length == size)
+        // 依次尝试几个历史用过的名字，避免换了文件名就找不到
+        foreach (var name in new[] { DeviceBinaryName, DeviceBinaryName + "-com260" })
         {
-            _cachedFfmpeg = path;
-            Log.Debug($"[assets] 复用已解出的 ffmpeg → {path}");
-            return path;
+            string candidate = Path.Combine(exeDir, name);
+            if (File.Exists(candidate)) return candidate;
         }
 
-        Directory.CreateDirectory(dir);
-        // 先写临时名再改名，避免解压中途退出留下半截文件
-        string tmp = path + ".tmp" + Environment.ProcessId;
-        using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
-            stream.CopyTo(fs);
-        File.Move(tmp, path, overwrite: true);
+        string hint = HasEmbeddedDeviceBinary
+            ? "本程序是旧的内嵌版本，但不再支持运行时解包。\n" +
+              "  请把 ohscrcpy 二进制放到程序同目录：" + exeDir
+            : "请把 ohscrcpy 二进制放到程序同目录：" + exeDir;
 
-        _cachedFfmpeg = path;
-        Log.Debug($"[assets] 已解出内嵌 ffmpeg → {path}（{new FileInfo(path).Length} 字节）");
-        return path;
+        throw new OhScrcpyException(
+            "找不到设备端二进制 ohscrcpy。\n  " + hint +
+            "\n  （构建脚本会把 client\\ohscrcpy 自动复制到 dist\\app\\）");
     }
 
-    /// <summary>启动时清理上次残留的解包目录（进程异常退出可能留下）。</summary>
-    public static void CleanupStale()
+    /// <summary>
+    /// 启动时的资源自检：缺什么就记一条明确的日志。
+    ///
+    /// 放在启动阶段而不是首次连接时，是为了让问题在日志开头就出现 ——
+    /// 以前这类缺失混在连接错误里，很难看出是这个原因。
+    /// </summary>
+    public static void VerifyLayout()
     {
+        string exeDir = AppPaths.ExeDir;
+        Log.Info($"[assets] 资源目录: {exeDir}");
+
         try
         {
-            string root = Path.Combine(Path.GetTempPath(), "ohscrcpy-desktop");
-            if (!Directory.Exists(root)) return;
-            foreach (var dir in Directory.GetDirectories(root))
-            {
-                var name = Path.GetFileName(dir);
-                // ffmpeg-<size> 这类缓存目录不按 pid 命名，保留（复用能加快启动）
-                if (name.StartsWith("ffmpeg-", StringComparison.Ordinal)) continue;
-                if (!int.TryParse(name, out int pid)) continue;
-                if (pid == Environment.ProcessId) continue;
-                // 进程还活着就跳过，避免误删正在使用的文件
-                try
-                {
-                    using var proc = System.Diagnostics.Process.GetProcessById(pid);
-                    if (!proc.HasExited) continue;
-                }
-                catch (ArgumentException) { /* 进程不存在，可以删 */ }
-                catch (InvalidOperationException) { }
-
-                try { Directory.Delete(dir, recursive: true); }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
-            }
+            var bin = LocateDeviceBinary();
+            long size = new FileInfo(bin).Length;
+            Log.Info($"[assets] 设备端二进制: {Path.GetFileName(bin)}（{size:N0} 字节）");
+            if (size < 1024)
+                Log.Warn("[assets] 设备端二进制过小，可能不是有效的 riscv64 可执行文件");
         }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
-    }
-
-    /// <summary>清理本次进程留下的临时解包目录（退出时调用）。</summary>
-    public static void CleanupCurrent()
-    {
-        try
+        catch (OhScrcpyException ex)
         {
-            string dir = Path.Combine(Path.GetTempPath(), "ohscrcpy-desktop",
-                                      Environment.ProcessId.ToString());
-            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+            Log.Error("[assets] " + ex.Message);
         }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+
+        string ff = Path.Combine(exeDir, "ffmpeg.exe");
+        if (File.Exists(ff))
+            Log.Info($"[assets] ffmpeg: {Path.GetFileName(ff)}（{new FileInfo(ff).Length:N0} 字节）");
+        else
+            Log.Warn($"[assets] 同目录没有 ffmpeg.exe，将尝试 PATH / 环境变量（{exeDir}）");
     }
 }

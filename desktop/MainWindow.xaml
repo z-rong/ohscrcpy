@@ -231,6 +231,9 @@
 
                 <!-- 右半：窗口控制按钮（和标签同一行） -->
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
+                    <Button x:Name="ExportLogCaptionButton" Style="{StaticResource CaptionButton}"
+                            Content="&#xE78C;" FontFamily="Segoe MDL2 Assets" FontSize="11"
+                            Click="OnExportLogClick" ToolTip="导出日志 (Ctrl+L)"/>
                     <Button x:Name="MinimizeButton" Style="{StaticResource CaptionButton}"
                             Content="&#xE921;" FontFamily="Segoe MDL2 Assets" FontSize="10"
                             Click="OnMinimizeClick" ToolTip="最小化"/>

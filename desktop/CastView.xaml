@@ -17,31 +17,91 @@
 
         <!-- 遮罩：连接中 / 失败 -->
         <Border x:Name="Overlay" Background="#F00B0D10">
-            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="520" Margin="32">
-                <TextBlock x:Name="OverlayTitle" Text="正在连接…"
-                           Foreground="#E6E9EF" FontSize="15"
-                           HorizontalAlignment="Center" TextWrapping="Wrap"/>
-                <TextBlock x:Name="OverlayDetail" Text=""
-                           Foreground="#8A93A5" FontSize="12" Margin="0,10,0,0"
-                           HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap"
-                           Visibility="Collapsed"/>
-                <ProgressBar x:Name="OverlayProgress" IsIndeterminate="True" Height="3" Width="200"
-                             Margin="0,18,0,0" Foreground="#4C8DFF"
-                             Background="#33FFFFFF" BorderThickness="0"/>
-                <Button x:Name="RetryButton" Content="重试" Click="OnRetryClick"
-                        HorizontalAlignment="Center" Margin="0,20,0,0" Padding="18,7"
-                        Background="#2A4C8DFF" Foreground="#E6E9EF" BorderThickness="0"
-                        Cursor="Hand" FontSize="12" Visibility="Collapsed">
-                    <Button.Template>
-                        <ControlTemplate TargetType="Button">
-                            <Border Background="{TemplateBinding Background}" CornerRadius="5"
-                                    Padding="{TemplateBinding Padding}">
-                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                            </Border>
-                        </ControlTemplate>
-                    </Button.Template>
-                </Button>
-            </StackPanel>
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+
+                <StackPanel Grid.Row="0" HorizontalAlignment="Center" VerticalAlignment="Center"
+                            MaxWidth="560" Margin="32,32,32,0">
+                    <TextBlock x:Name="OverlayTitle" Text="正在连接…"
+                               Foreground="#E6E9EF" FontSize="15"
+                               HorizontalAlignment="Center" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="OverlayDetail" Text=""
+                               Foreground="#8A93A5" FontSize="12" Margin="0,10,0,0"
+                               HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap"
+                               Visibility="Collapsed"/>
+                    <ProgressBar x:Name="OverlayProgress" IsIndeterminate="True" Height="3" Width="200"
+                                 Margin="0,18,0,0" Foreground="#4C8DFF"
+                                 Background="#33FFFFFF" BorderThickness="0"/>
+                    <Button x:Name="RetryButton" Content="重试" Click="OnRetryClick"
+                            HorizontalAlignment="Center" Margin="0,20,0,0" Padding="18,7"
+                            Background="#2A4C8DFF" Foreground="#E6E9EF" BorderThickness="0"
+                            Cursor="Hand" FontSize="12" Visibility="Collapsed">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border Background="{TemplateBinding Background}" CornerRadius="5"
+                                        Padding="{TemplateBinding Padding}">
+                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                </Border>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
+                </StackPanel>
+
+                <!-- 执行日志：只在失败时出现，让用户直接看到「哪一步错了」，
+                     不必再去翻日志文件。默认展开，可折叠。 -->
+                <Grid x:Name="LogPanel" Grid.Row="1" Margin="32,18,32,24" Visibility="Collapsed">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,6">
+                        <TextBlock Text="执行日志" Foreground="#8A93A5" FontSize="12"
+                                   VerticalAlignment="Center"/>
+                        <Button x:Name="ToggleLogButton" Content="隐藏" Click="OnToggleLogClick"
+                                Margin="10,0,0,0" Padding="8,2" Background="Transparent"
+                                Foreground="#6E7A8F" BorderThickness="0" Cursor="Hand" FontSize="11">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border Background="Transparent" Padding="{TemplateBinding Padding}">
+                                        <TextBlock Text="{TemplateBinding Content}"
+                                                   Foreground="{TemplateBinding Foreground}" FontSize="11"/>
+                                    </Border>
+                                </ControlTemplate>
+                            </Button.Template>
+                        </Button>
+                        <Button x:Name="ExportLogButton" Content="导出日志…" Click="OnExportLogClick"
+                                Margin="4,0,0,0" Padding="10,3" Background="#22FFFFFF"
+                                Foreground="#C8D0DC" BorderThickness="0" Cursor="Hand" FontSize="11">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border Background="{TemplateBinding Background}" CornerRadius="4"
+                                            Padding="{TemplateBinding Padding}">
+                                        <TextBlock Text="{TemplateBinding Content}"
+                                                   Foreground="{TemplateBinding Foreground}" FontSize="11"/>
+                                    </Border>
+                                </ControlTemplate>
+                            </Button.Template>
+                        </Button>
+                    </StackPanel>
+
+                    <Border Grid.Row="1" Background="#CC000000" CornerRadius="5"
+                            BorderBrush="#333333" BorderThickness="1" Padding="10">
+                        <ScrollViewer x:Name="LogScroll" VerticalScrollBarVisibility="Auto"
+                                      HorizontalScrollBarVisibility="Auto">
+                            <TextBox x:Name="LogText" IsReadOnly="True" IsReadOnlyCaretVisible="False"
+                                     Background="Transparent" BorderThickness="0"
+                                     Foreground="#B6C0CE" FontFamily="Consolas,Cascadia Mono,monospace"
+                                     FontSize="11.5" TextWrapping="NoWrap"
+                                     VerticalScrollBarVisibility="Disabled"
+                                     HorizontalScrollBarVisibility="Disabled"/>
+                        </ScrollViewer>
+                    </Border>
+                </Grid>
+            </Grid>
         </Border>
     </Grid>
 </UserControl>

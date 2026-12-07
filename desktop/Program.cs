@@ -51,29 +51,32 @@ public static class Program
 
         if (options is null) return 0;   // --help
 
-        // --log / --log-dir / --no-log 已在解析阶段各自调用过 Log.Startup；
-        // 若用户一个都没给（CurrentFile 还是 null 且没被禁用），用默认路径。
-        if (Log.CurrentFile is null && !Log.FileDisabled)
-        {
-            try { Log.Startup(null); } catch (Exception) { }
-        }
-        // 把启动阶段缓存的日志写进最终文件
+        // 日志默认**不写文件**：只留内存 + 控制台。
+        // 需要落盘时由用户主动「导出日志」（Ctrl+L / 画面上的按钮），或
+        // 显式加 --log / --log-dir 在启动时就开始写。
+        //
+        // 无论有没有文件都要结束缓冲：缓冲期的条目只进了 _buffer，没进
+        // 文件但也**已经进了内存队列**（Write 里两者都写），所以这里必须调用
+        // 一次让 _buffering 归位，否则后续日志会一直往 _buffer 里堆。
         try { Log.FlushBufferedTo(); } catch (Exception) { }
 
         Log.Verbose = options.Verbose;
-        if (Log.CurrentFile is not null)
-            Log.Info($"[app] 日志文件: {Log.CurrentFile}");
-        else
-            Log.Info("[app] 文件日志已关闭（--no-log）");
+        Log.Info(Log.CurrentFile is not null
+            ? $"[app] 日志文件: {Log.CurrentFile}"
+            : "[app] 日志仅保存在内存中（需要时用「导出日志」保存）");
 
         HdcRunner.Executable = options.HdcPath;
+
+        // 资源自检：确认 exe 同目录里有 ohscrcpy / ffmpeg.exe。
+        // 放在这里而不是等首次连接，是为了让「缺文件」在日志开头就暴露，
+        // 而不是伪装成一条难懂的连接失败。
         try
         {
-            EmbeddedAssets.CleanupStale();
+            EmbeddedAssets.VerifyLayout();
         }
         catch (Exception ex)
         {
-            Log.Warn("[app] 清理临时文件失败: " + ex.Message);
+            Log.Warn("[app] 资源自检异常: " + ex.Message);
         }
 
         var app = new Application

@@ -33,6 +33,31 @@ public partial class CastView : UserControl
         InputLayer.MouseLeftButtonUp += OnMouseUp;
         InputLayer.MouseWheel += OnMouseWheel;
         InputLayer.MouseRightButtonUp += OnRightButtonUp;
+
+        // 日志面板开着时，新日志进来就刷新（限流，避免每帧都重排文本）
+        Log.Written += OnLogWritten;
+        Unloaded += (_, _) => Log.Written -= OnLogWritten;
+    }
+
+    private DateTime _lastLogRefresh = DateTime.MinValue;
+
+    private void OnLogWritten(Log.LogEntry entry)
+    {
+        // 面板没开就不做任何事（绝大多数时间处于此状态）
+        if (!_logExpanded || LogPanel.Visibility != Visibility.Visible) return;
+
+        // 最多每 250ms 刷新一次：失败排查时日志量很小，但连接过程中
+        // hdc 命令会连续产生多条，逐条刷新会让界面发卡。
+        var now = DateTime.UtcNow;
+        if ((now - _lastLogRefresh).TotalMilliseconds < 250) return;
+        _lastLogRefresh = now;
+
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(RefreshLogText));
+            return;
+        }
+        RefreshLogText();
     }
 
     public CastSession? Session => _session;
@@ -106,6 +131,7 @@ public partial class CastView : UserControl
         if (s is null)
         {
             Overlay.Visibility = Visibility.Collapsed;
+            LogPanel.Visibility = Visibility.Collapsed;
             return;
         }
 
@@ -113,6 +139,7 @@ public partial class CastView : UserControl
         {
             case SessionState.Streaming:
                 Overlay.Visibility = Visibility.Collapsed;
+                LogPanel.Visibility = Visibility.Collapsed;
                 break;
 
             case SessionState.Error:
@@ -123,6 +150,8 @@ public partial class CastView : UserControl
                     ? Visibility.Collapsed : Visibility.Visible;
                 OverlayProgress.Visibility = Visibility.Collapsed;
                 RetryButton.Visibility = Visibility.Visible;
+                // 失败时把执行日志摊开，用户不用再去翻文件
+                ShowLogPanel();
                 break;
 
             case SessionState.Closed:
@@ -131,6 +160,7 @@ public partial class CastView : UserControl
                 OverlayDetail.Visibility = Visibility.Collapsed;
                 OverlayProgress.Visibility = Visibility.Collapsed;
                 RetryButton.Visibility = Visibility.Collapsed;
+                LogPanel.Visibility = Visibility.Collapsed;
                 break;
 
             default: // Connecting
@@ -139,7 +169,106 @@ public partial class CastView : UserControl
                 OverlayDetail.Visibility = Visibility.Collapsed;
                 OverlayProgress.Visibility = Visibility.Visible;
                 RetryButton.Visibility = Visibility.Collapsed;
+                LogPanel.Visibility = Visibility.Collapsed;
                 break;
+        }
+    }
+
+    // ── 执行日志面板 ─────────────────────────────────────────────────────────
+    private bool _logExpanded = true;
+
+    private void ShowLogPanel()
+    {
+        _logExpanded = true;
+        LogPanel.Visibility = Visibility.Visible;
+        LogScroll.Visibility = Visibility.Visible;
+        ToggleLogButton.Content = "隐藏";
+        RefreshLogText();
+    }
+
+    /// <summary>
+    /// 把内存日志渲染到面板里。
+    ///
+    /// 只取**本次会话相关**的条目：全局日志混着其它设备的连接记录（多标签并用时
+    /// 会互相干扰），把别人的日志显示在当前标签上只会造成误导。判据是
+    /// `[session:<serial>]` 前缀，外加不带 session 前缀的通用条目（[app]/[hdc]/[video]）。
+    /// </summary>
+    private void RefreshLogText()
+    {
+        var s = _session;
+        if (s is null) return;
+
+        string tag = $"[session:{s.Serial}]";
+        var entries = Log.Snapshot();
+
+        var sb = new System.Text.StringBuilder(entries.Count * 48);
+        foreach (var e in entries)
+        {
+            // Debug 级噪音很大（每帧/每条 hdc），失败排查时反而碍事：
+            // 只有 -v 模式才显示。Info 及以上始终显示。
+            if (e.Level == LogLevel.Debug && !Log.Verbose) continue;
+
+            bool mine = e.Message.Contains(tag, StringComparison.Ordinal);
+            bool generic = !e.Message.Contains("[session:", StringComparison.Ordinal);
+            if (!mine && !generic) continue;
+
+            sb.AppendLine(e.ToString());
+        }
+
+        if (sb.Length == 0)
+            sb.AppendLine("（没有可显示的执行日志）");
+
+        LogText.Text = sb.ToString();
+
+        // 自动滚到最新一行，用户看到的就是「最后错在哪」
+        LogScroll.ScrollToEnd();
+    }
+
+    private void OnToggleLogClick(object sender, RoutedEventArgs e)
+    {
+        _logExpanded = !_logExpanded;
+        LogScroll.Visibility = _logExpanded ? Visibility.Visible : Visibility.Collapsed;
+        ToggleLogButton.Content = _logExpanded ? "隐藏" : "展开";
+    }
+
+    private void OnExportLogClick(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "导出 ohscrcpy 日志",
+            FileName = _session is null
+                ? $"ohscrcpy-log-{DateTime.Now:yyyyMMdd-HHmmss}.txt"
+                : $"ohscrcpy-{_session.Serial}-{DateTime.Now:yyyyMMdd-HHmmss}.txt",
+            Filter = "文本文件 (*.txt)|*.txt|所有文件 (*.*)|*.*",
+            DefaultExt = ".txt",
+            AddExtension = true
+        };
+
+        if (dialog.ShowDialog() != true) return;
+
+        string? error = Log.ExportTo(dialog.FileName, _session?.Serial);
+        // 用 Window.GetWindow(this) 而不是直接传 this：MessageBox.Show 的
+        // 带 owner 重载要的是 Window，UserControl 不是。
+        var owner = Window.GetWindow(this);
+
+        if (error is null)
+        {
+            Log.Info($"[ui] 日志已导出: {dialog.FileName}");
+            if (owner is not null)
+                MessageBox.Show(owner, "日志已保存到：\n" + dialog.FileName, "导出成功",
+                                MessageBoxButton.OK, MessageBoxImage.Information);
+            else
+                MessageBox.Show("日志已保存到：\n" + dialog.FileName, "导出成功",
+                                MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        else
+        {
+            if (owner is not null)
+                MessageBox.Show(owner, "导出失败：" + error, "导出失败",
+                                MessageBoxButton.OK, MessageBoxImage.Error);
+            else
+                MessageBox.Show("导出失败：" + error, "导出失败",
+                                MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 

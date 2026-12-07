@@ -435,8 +435,9 @@ internal sealed class DeviceSession : IDisposable
             if (File.Exists(candidate)) return candidate;
         }
 
-        // 2) 内置资源：解到临时目录
-        return EmbeddedAssets.ExtractDeviceBinary();
+        // 2) 就在 exe 同目录里找；找不到会抛出带修复指引的异常。
+        //    不再回退到运行时解包 —— 那条路在某些机器上会因目录权限直接失败。
+        return EmbeddedAssets.LocateDeviceBinary();
     }
 
     // ── 虚拟屏 UI 补齐 ───────────────────────────────────────────────────────

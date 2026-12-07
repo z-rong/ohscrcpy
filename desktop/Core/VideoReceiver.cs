@@ -349,16 +349,12 @@ internal static class FfmpegLocator
     {
         if (_cached is not null) return _cached;
 
-        // 0) 内嵌 ffmpeg（随 exe 分发，新机器开箱即用）
-        var embedded = EmbeddedAssets.ExtractFfmpeg();
-        if (embedded is not null) return _cached = embedded;
-
         // 1) 可配置路径优先（设置里指定）
         var configured = Environment.GetEnvironmentVariable("OHSCRCPY_FFMPEG");
         if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured))
             return _cached = configured;
 
-        // 2) exe 同目录（便于分发时自带 ffmpeg.exe）
+        // 2) exe 同目录（分发时随包提供，构建脚本会自动复制）
         // 用 AppPaths.ExeDir 而不是 AppContext.BaseDirectory ——
         // 单文件发布时后者是解压临时目录，用户放旁边的 ffmpeg 永远找不到。
         string local = Path.Combine(AppPaths.ExeDir, "ffmpeg.exe");
