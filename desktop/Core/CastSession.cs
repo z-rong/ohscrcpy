@@ -351,10 +351,10 @@ public sealed class CastSession : INotifyPropertyChanged, IDisposable
             OnPropertyChanged(nameof(Rotation));
         }
 
-        // 只有在还没出过画面时才用「编码尺寸推测值」兜底；
-        // 一旦开始渲染，DeviceWidth/Height 会由 TryRender 按实际显示尺寸校正，
-        // 那才是坐标映射该用的值（裁剪+旋转之后）。
-        if (!HasPicture)
+        // 设备逻辑分辨率只来自帧头：编码宽高按 rotation 换向后就是设备坐标系。
+        // 客户端不做任何黑边裁剪，渲染位图尺寸与这里一致；运行中旋转时
+        // （ResolutionChanged 由 VideoReceiver 触发）这里也会同步更新。
+        if (state.DeviceWidth != DeviceWidth || state.DeviceHeight != DeviceHeight)
         {
             DeviceWidth = state.DeviceWidth;
             DeviceHeight = state.DeviceHeight;
@@ -392,18 +392,8 @@ public sealed class CastSession : INotifyPropertyChanged, IDisposable
             SetState("投屏中", SessionState.Streaming);
         }
 
-        // 坐标映射必须用「裁剪+旋转后的实际显示尺寸」，否则点到设备的坐标会偏。
-        // 例如 nantiandev1 原始帧 1920x1200 但内容只有 748x1198，
-        // 转正后是 1198x748 —— 用 1920x1200 算映射整体会错位。
-        int dw = Renderer.DisplayWidth, dh = Renderer.DisplayHeight;
-        if (dw > 0 && dh > 0 && (dw != DeviceWidth || dh != DeviceHeight))
-        {
-            DeviceWidth = dw;
-            DeviceHeight = dh;
-            OnPropertyChanged(nameof(DeviceWidth));
-            OnPropertyChanged(nameof(DeviceHeight));
-        }
-
+        // 设备逻辑分辨率由帧头（width/height/rotation）唯一决定，见 OnResolutionChanged。
+        // 渲染位图只是整帧转正，尺寸天然一致，不再从渲染结果反推设备坐标系。
         _lastRenderedAt = Environment.TickCount64;
         return true;
     }

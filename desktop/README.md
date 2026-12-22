@@ -31,8 +31,7 @@ desktop/
 | `HdcRunner.cs` | hdc 命令封装 |
 | `VideoReceiver.cs` | TCP 接收视频流，按 29 字节帧头切分 NALU |
 | `FfmpegDecoder.cs` | ffmpeg 子进程解码，只保留最新帧 |
-| `FrameRenderer.cs` | NV12 → BGRA + 黑边裁剪 + 旋转，写入 WriteableBitmap |
-| `LetterboxDetector.cs` | 检测编码帧里的真实内容区（有些设备带黑边） |
+| `FrameRenderer.cs` | NV12/YUV420P → BGRA + 按 rotation 转正（不裁剪），写入 WriteableBitmap |
 | `CtrlClient.cs` | 输入事件发送（触摸/按键） |
 | `KeyMap.cs` | PC 键码 → 设备键码映射 |
 | `Proto.cs` | 线路协议常量与结构 |
@@ -275,23 +274,15 @@ Error while decoding stream #0:0: Invalid data found when processing input
 | com3k3321280036 | 1920×1080 | 0 | 1920×1080 | 不转，画面已正立 |
 | nantiandev1 | 1920×1200 | 3 (270°) | 1920×1200 | **逆时针 90°**（顺时针 270°）|
 
-nantiandev1 的特殊之处：编码帧是 1920×1200 的横画布，但真实内容只占中间
-**748×1198** 的竖条（两侧纯黑填充），且内容上下颠倒。直接整帧旋转会把黑边
-一起转过去，画面看起来「缩成一小块」。
+客户端**不做任何黑边检测或画面裁剪**：黑边也是设备画面的一部分，必须原样显示。
+`FrameRenderer` 只做「解码帧 → BGRA → 按帧头 rotation 转正 → 写整帧位图」，
+旋转 90/270 时宽高互换。反控坐标直接按帧头宽高（及 rotation）换算，不依赖
+任何像素检测结果。
 
-**处理顺序必须是「先裁黑边、再旋转」**：
-
-1. 在原始帧坐标系里检测连续纯黑的边（`LetterboxDetector`，扫描 NV12 的 Y 平面）
-2. 裁出内容区 748×1198
-3. 顺时针转 270° → 得到 1198×748 的正立画面
-
-这套逻辑在 `FrameRenderer.Render` 里，`LetterboxDetector` 做黑边检测。
-检测会缓存（尺寸不变就不重复扫），且黑边超过单边 45% 时放弃裁剪，
-避免把画面本身就有的深色区域误裁掉。
-
-> 坐标映射也必须用「裁剪+旋转后」的实际显示尺寸。用编码帧尺寸（1920×1200）
-> 算点击位置会整体错位，所以 `CastSession.TryRender` 每帧校正
-> `DeviceWidth/Height`。
+> 历史教训：曾为适配个别设备（nantiandev1，编码画布 1920×1200，内容只占中间
+> 748×1198 竖条）在客户端加了「扫描纯黑像素自动裁边」的逻辑。结果在 shihuan
+> 上打开相机时（画面本身几乎全黑、只有底部控件），被误判成黑边裁成 836×568，
+> 画面被放大显得拉伸、反控坐标也错位。像素是黑的 ≠ 这是黑边，不能靠扫像素猜。
 
 ### 渲染
 
